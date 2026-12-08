@@ -1,0 +1,9 @@
+apscheduler>=3.10.4,<4.0
+beautifulsoup4>=4.12.3,<5.0
+cryptography>=43.0.0,<45.0
+openai>=1.58.0,<2.0
+playwright>=1.49.0,<2.0
+psycopg[binary]>=3.2.0,<4.0
+python-dotenv>=1.0.1,<2.0
+python-telegram-bot>=21.6,<22.0
+pyyaml>=6.0.2,<7.0
