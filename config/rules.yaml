@@ -1,0 +1,29 @@
+polling:
+  lookback_days: 3
+  max_emails_per_run: 40
+
+mail_handling:
+  hackathon_keywords:
+    - "hackathon"
+    - "buildathon"
+    - "ideathon"
+    - "codefest"
+    - "devpost"
+    - "devfolio"
+    - "unstop"
+    - "mlh"
+    - "lu.ma"
+    - "luma"
+    - "eventbrite"
+  newsletter_keywords:
+    - "unsubscribe"
+    - "weekly digest"
+    - "newsletter"
+    - "promotion"
+  labels:
+    hackathon: "AI/Hackathons"
+    applied: "AI/Hackathons-Applied"
+    skipped: "AI/Hackathons-Skipped"
+    newsletter: "AI/Newsletters"
+  auto_label: true
+  auto_archive_newsletters: false

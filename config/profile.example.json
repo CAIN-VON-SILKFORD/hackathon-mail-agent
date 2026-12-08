@@ -1,0 +1,15 @@
+{
+  "full_name": "Your Name",
+  "email": "you@gmail.com",
+  "phone": "+91-9000000000",
+  "organization": "Your College / Company",
+  "role": "Student / Developer",
+  "github_url": "https://github.com/your-username",
+  "linkedin_url": "https://linkedin.com/in/your-username",
+  "portfolio_url": "https://your-site.dev",
+  "skills": ["Python", "AI/ML", "Full-Stack"],
+  "tshirt_size": "M",
+  "default_team_preference": "Solo",
+  "city": "Bengaluru",
+  "country": "India"
+}
