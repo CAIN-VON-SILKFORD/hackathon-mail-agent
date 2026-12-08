@@ -1,0 +1,225 @@
+"""Main 24/7 service entrypoint combining APScheduler and the Telegram approval bot."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from zoneinfo import ZoneInfo
+
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+from src.ai.extractor import extract_hackathon_details
+from src.ai.openrouter_client import OpenRouterClient, OpenRouterConfigError
+from src.ai.summarizer import build_weekly_summary
+from src.approval.telegram_bot import ApprovalBot
+from src.config import Settings
+from src.mail.client import GmailImapClient
+from src.mail.triager import classify_mail_locally
+from src.registrar.runner import run_registration
+from src.storage.db import Database
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("hackathon-agent")
+
+
+class HackathonAgentService:
+    """Orchestrates email monitoring, approvals, auto-registration, and weekly digests."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.db = Database(database_url=settings.database_url, sqlite_path=settings.sqlite_path)
+        self.mail = GmailImapClient(
+            address=settings.gmail_address,
+            app_password=settings.gmail_app_password,
+            imap_host=settings.imap_host,
+        )
+        self.llm: OpenRouterClient | None = None
+        if settings.openrouter_api_key:
+            self.llm = OpenRouterClient(
+                api_key=settings.openrouter_api_key,
+                model=settings.openrouter_model,
+                site_url=settings.openrouter_site_url,
+                app_name=settings.openrouter_app_name,
+            )
+        else:
+            logger.warning(
+                "OPENROUTER_API_KEY is not set (create one at https://openrouter.ai/keys). "
+                "Running with keyword/heuristic fallback until configured."
+            )
+
+        self.bot = ApprovalBot(
+            token=settings.telegram_bot_token,
+            default_chat_id=settings.telegram_chat_id,
+            db=self.db,
+            on_approve=self.handle_approval,
+            on_scan_now=self.poll_inbox,
+            on_summary_now=self.send_weekly_summary,
+        )
+
+    async def poll_inbox(self) -> str:
+        """Fetch recent emails, apply mail rules, detect hackathons, and send approval prompts."""
+        if not self.mail.is_configured():
+            return "Gmail credentials not configured (set GMAIL_ADDRESS and GMAIL_APP_PASSWORD)."
+
+        polling_cfg = self.settings.rules.get("polling", {})
+        mail_cfg = self.settings.rules.get("mail_handling", {})
+        labels = mail_cfg.get("labels", {})
+        auto_label = bool(mail_cfg.get("auto_label", True))
+        auto_archive_news = bool(mail_cfg.get("auto_archive_newsletters", False))
+
+        emails = await asyncio.to_thread(
+            self.mail.fetch_recent_emails,
+            int(polling_cfg.get("lookback_days", 3)),
+            int(polling_cfg.get("max_emails_per_run", 40)),
+        )
+
+        new_count = 0
+        hackathon_count = 0
+
+        for item in emails:
+            if self.db.is_email_processed(item.message_id):
+                continue
+            new_count += 1
+
+            local_cat = classify_mail_locally(item, self.settings.rules)
+            if local_cat == "newsletter":
+                action = "labeled_newsletter" if auto_label else "logged"
+                if auto_label:
+                    await asyncio.to_thread(
+                        self.mail.apply_label,
+                        item.uid,
+                        labels.get("newsletter", "AI/Newsletters"),
+                        auto_archive_news,
+                    )
+                self.db.mark_email_processed(item.message_id, item.sender, item.subject, "newsletter", action)
+                continue
+
+            if local_cat != "hackathon_candidate":
+                self.db.mark_email_processed(item.message_id, item.sender, item.subject, "other", "ignored")
+                continue
+
+            try:
+                extracted = await asyncio.to_thread(
+                    extract_hackathon_details,
+                    item.subject,
+                    item.sender,
+                    item.body_text,
+                    item.links,
+                    self.llm,
+                )
+            except OpenRouterConfigError as exc:
+                logger.error("%s", exc)
+                return str(exc)
+
+            if not extracted.is_hackathon:
+                self.db.mark_email_processed(item.message_id, item.sender, item.subject, "non_hackathon", "ignored")
+                continue
+
+            hackathon_count += 1
+            if auto_label:
+                await asyncio.to_thread(
+                    self.mail.apply_label,
+                    item.uid,
+                    labels.get("hackathon", "AI/Hackathons"),
+                    False,
+                )
+
+            hid = self.db.create_hackathon(
+                message_id=item.message_id,
+                title=extracted.title,
+                platform=extracted.platform,
+                registration_url=extracted.registration_url,
+                deadline=extracted.deadline,
+                mode=extracted.mode,
+                team_rule=extracted.team_rule,
+                summary=extracted.summary,
+                status="pending_approval",
+            )
+            self.db.mark_email_processed(item.message_id, item.sender, item.subject, "hackathon", "sent_for_approval")
+            hackathon_row = self.db.get_hackathon(hid)
+            if hackathon_row:
+                await self.bot.send_approval_request(hackathon_row)
+
+        summary = f"Scan complete: {new_count} new email(s) checked, {hackathon_count} hackathon(s) sent for approval."
+        logger.info(summary)
+        return summary
+
+    async def handle_approval(self, hackathon_id: int) -> str:
+        """Run Playwright registration once the user taps Approve."""
+        hackathon = self.db.get_hackathon(hackathon_id)
+        if not hackathon:
+            return "Hackathon not found."
+
+        result = await run_registration(
+            platform=hackathon["platform"],
+            url=hackathon["registration_url"],
+            profile=self.settings.profile,
+            all_creds=self.settings.platform_credentials,
+        )
+        self.db.update_hackathon_status(hackathon_id, result.status, result.message)
+        self.db.record_application(
+            hackathon_id=hackathon_id,
+            platform=hackathon["platform"],
+            status=result.status,
+            confirmation_ref=result.confirmation_ref,
+            error_message="" if result.status == "applied" else result.message,
+        )
+        return f"[{result.status.upper()}] {hackathon['title']}\n{result.message}"
+
+    async def send_weekly_summary(self) -> str:
+        """Compile and send the weekly summary report."""
+        report_data = self.db.get_weekly_report_data(days=7)
+        report = await asyncio.to_thread(build_weekly_summary, report_data, self.llm)
+        await self.bot.send_text(report)
+        return report
+
+    def run(self) -> None:
+        if not self.settings.telegram_bot_token:
+            raise RuntimeError("TELEGRAM_BOT_TOKEN is required to run the service.")
+
+        tz = ZoneInfo(self.settings.timezone)
+        scheduler = AsyncIOScheduler(timezone=tz)
+
+        async def on_startup(app) -> None:
+            scheduler.add_job(
+                self.poll_inbox,
+                "interval",
+                minutes=self.settings.poll_interval_minutes,
+                id="poll_inbox",
+                replace_existing=True,
+            )
+            scheduler.add_job(
+                self.send_weekly_summary,
+                "cron",
+                day_of_week=self.settings.weekly_summary_day,
+                hour=self.settings.weekly_summary_hour,
+                minute=self.settings.weekly_summary_minute,
+                id="weekly_summary",
+                replace_existing=True,
+            )
+            scheduler.start()
+            logger.info(
+                "Scheduler started: polling every %s min; weekly summary %s %02d:%02d (%s).",
+                self.settings.poll_interval_minutes,
+                self.settings.weekly_summary_day,
+                self.settings.weekly_summary_hour,
+                self.settings.weekly_summary_minute,
+                self.settings.timezone,
+            )
+
+        app = self.bot.build(post_init=on_startup)
+        logger.info("Starting Telegram bot & background worker...")
+        app.run_polling(drop_pending_updates=False)
+
+
+def main() -> None:
+    settings = Settings()
+    service = HackathonAgentService(settings)
+    service.run()
+
+
+if __name__ == "__main__":
+    main()
