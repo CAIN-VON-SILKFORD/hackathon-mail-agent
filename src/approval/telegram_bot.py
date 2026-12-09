@@ -11,6 +11,8 @@ from telegram.ext import (
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    MessageHandler,
+    filters,
 )
 
 from src.storage.db import Database
@@ -29,6 +31,7 @@ class ApprovalBot:
         on_approve: Callable[[int], Awaitable[str]],
         on_scan_now: Callable[[], Awaitable[str]],
         on_summary_now: Callable[[], Awaitable[str]],
+        on_find_hackathon: Callable[[str], Awaitable[str]] | None = None,
     ) -> None:
         self.token = token
         self.default_chat_id = default_chat_id.strip()
@@ -36,6 +39,7 @@ class ApprovalBot:
         self.on_approve = on_approve
         self.on_scan_now = on_scan_now
         self.on_summary_now = on_summary_now
+        self.on_find_hackathon = on_find_hackathon
         self.app: Application | None = None
 
     def get_chat_id(self) -> str | None:
@@ -89,14 +93,46 @@ class ApprovalBot:
                 f"Connected! Your Chat ID (`{chat_id}`) is saved.\n\n"
                 "Commands:\n"
                 "/scan - Check inbox right now\n"
+                "/find <name> - Search Devpost/Unstop/Devfolio/Luma & apply\n"
                 "/summary - Get weekly summary now\n"
-                "/status - View applied & pending count",
+                "/status - View applied & pending count\n\n"
+                "You can also just type any hackathon name directly!",
                 parse_mode="Markdown",
             )
 
     async def _cmd_scan(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("Scanning inbox for hackathon emails...")
-        result = await self.on_scan_now()
+        try:
+            result = await self.on_scan_now()
+        except Exception as exc:
+            logger.exception("Manual /scan failed")
+            result = f"Scan failed: {exc}"
+        await update.message.reply_text(result)
+
+    async def _cmd_find(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = " ".join(context.args).strip() if context.args else ""
+        if not query:
+            await update.message.reply_text("Usage: `/find <hackathon name>` (or just type the hackathon name).", parse_mode="Markdown")
+            return
+        await self._handle_find_query(update, query)
+
+    async def _on_text_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.message or not update.message.text:
+            return
+        query = update.message.text.strip()
+        if query and not query.startswith("/"):
+            await self._handle_find_query(update, query)
+
+    async def _handle_find_query(self, update: Update, query: str) -> None:
+        if not self.on_find_hackathon:
+            await update.message.reply_text("Search handler is not configured.")
+            return
+        await update.message.reply_text(f"Searching Devpost, Unstop, Devfolio & Luma for: *{query}*...", parse_mode="Markdown")
+        try:
+            result = await self.on_find_hackathon(query)
+        except Exception as exc:
+            logger.exception("Hackathon search failed")
+            result = f"Search failed: {exc}"
         await update.message.reply_text(result)
 
     async def _cmd_summary(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -142,8 +178,10 @@ class ApprovalBot:
         app = builder.build()
         app.add_handler(CommandHandler("start", self._cmd_start))
         app.add_handler(CommandHandler("scan", self._cmd_scan))
+        app.add_handler(CommandHandler("find", self._cmd_find))
         app.add_handler(CommandHandler("summary", self._cmd_summary))
         app.add_handler(CommandHandler("status", self._cmd_status))
         app.add_handler(CallbackQueryHandler(self._on_button))
+        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self._on_text_message))
         self.app = app
         return app

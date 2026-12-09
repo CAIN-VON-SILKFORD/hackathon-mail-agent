@@ -16,6 +16,7 @@ from src.config import Settings
 from src.mail.client import GmailImapClient
 from src.mail.triager import classify_mail_locally
 from src.registrar.runner import run_registration
+from src.registrar.search import search_hackathons_by_name
 from src.storage.db import Database
 
 logging.basicConfig(
@@ -57,6 +58,7 @@ class HackathonAgentService:
             on_approve=self.handle_approval,
             on_scan_now=self.poll_inbox,
             on_summary_now=self.send_weekly_summary,
+            on_find_hackathon=self.search_and_prompt,
         )
 
     async def poll_inbox(self) -> str:
@@ -168,6 +170,33 @@ class HackathonAgentService:
             error_message="" if result.status == "applied" else result.message,
         )
         return f"[{result.status.upper()}] {hackathon['title']}\n{result.message}"
+
+    async def search_and_prompt(self, query: str) -> str:
+        """Search Devpost/Unstop/Devfolio/Luma by hackathon name and send approval cards."""
+        matches = await search_hackathons_by_name(query)
+        if not matches:
+            return f"No hackathons found for '{query}' across Devpost, Unstop, Devfolio, or Luma."
+
+        sent = 0
+        for item in matches[:3]:
+            synthetic_id = f"search:{item.platform}:{item.url}"
+            hid = self.db.create_hackathon(
+                message_id=synthetic_id,
+                title=item.title,
+                platform=item.platform,
+                registration_url=item.url,
+                deadline="Check link",
+                mode="unknown",
+                team_rule="Check details",
+                summary=f"Found via search for '{query}' on {item.platform}.",
+                status="pending_approval",
+            )
+            row = self.db.get_hackathon(hid)
+            if row:
+                await self.bot.send_approval_request(row)
+                sent += 1
+
+        return f"Found {sent} match(es) for '{query}'. Tap 'Approve & Register' above on the one you want!"
 
     async def send_weekly_summary(self) -> str:
         """Compile and send the weekly summary report."""
