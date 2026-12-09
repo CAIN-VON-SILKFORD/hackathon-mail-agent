@@ -14,6 +14,7 @@ from src.ai.summarizer import build_weekly_summary
 from src.approval.telegram_bot import ApprovalBot
 from src.config import Settings
 from src.mail.client import GmailImapClient
+from src.mail.composio_client import ComposioGmailClient
 from src.mail.triager import classify_mail_locally
 from src.registrar.runner import run_registration
 from src.registrar.search import search_hackathons_by_name
@@ -32,11 +33,19 @@ class HackathonAgentService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.db = Database(database_url=settings.database_url, sqlite_path=settings.sqlite_path)
-        self.mail = GmailImapClient(
-            address=settings.gmail_address,
-            app_password=settings.gmail_app_password,
-            imap_host=settings.imap_host,
-        )
+        if settings.composio_api_key:
+            self.mail: ComposioGmailClient | GmailImapClient = ComposioGmailClient(
+                api_key=settings.composio_api_key,
+                connected_account_id=settings.composio_gmail_account_id,
+                target_email=settings.gmail_address,
+            )
+            logger.info("Using Composio OAuth Gmail client.")
+        else:
+            self.mail = GmailImapClient(
+                address=settings.gmail_address,
+                app_password=settings.gmail_app_password,
+                imap_host=settings.imap_host,
+            )
         self.llm: OpenRouterClient | None = None
         if settings.openrouter_api_key:
             self.llm = OpenRouterClient(
@@ -64,7 +73,7 @@ class HackathonAgentService:
     async def poll_inbox(self) -> str:
         """Fetch recent emails, apply mail rules, detect hackathons, and send approval prompts."""
         if not self.mail.is_configured():
-            return "Gmail credentials not configured (set GMAIL_ADDRESS and GMAIL_APP_PASSWORD)."
+            return "Email not configured (set COMPOSIO_API_KEY, or GMAIL_ADDRESS + GMAIL_APP_PASSWORD)."
 
         polling_cfg = self.settings.rules.get("polling", {})
         mail_cfg = self.settings.rules.get("mail_handling", {})

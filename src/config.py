@@ -74,6 +74,9 @@ class Settings:
     imap_host: str = field(default_factory=lambda: os.getenv("IMAP_HOST", "imap.gmail.com").strip())
     smtp_host: str = field(default_factory=lambda: os.getenv("SMTP_HOST", "smtp.gmail.com").strip())
 
+    composio_api_key: str = field(default_factory=lambda: os.getenv("COMPOSIO_API_KEY", "").strip())
+    composio_gmail_account_id: str = field(default_factory=lambda: os.getenv("COMPOSIO_GMAIL_ACCOUNT_ID", "").strip())
+
     telegram_bot_token: str = field(default_factory=lambda: os.getenv("TELEGRAM_BOT_TOKEN", "").strip())
     telegram_chat_id: str = field(default_factory=lambda: os.getenv("TELEGRAM_CHAT_ID", "").strip())
 
