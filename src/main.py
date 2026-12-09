@@ -171,9 +171,9 @@ class HackathonAgentService:
         )
         return f"[{result.status.upper()}] {hackathon['title']}\n{result.message}"
 
-    async def search_and_prompt(self, query: str) -> str:
+    async def search_and_prompt(self, query: str, on_progress=None) -> str:
         """Search Devpost/Unstop/Devfolio/Luma by hackathon name and send approval cards."""
-        matches = await search_hackathons_by_name(query)
+        matches = await search_hackathons_by_name(query, on_progress=on_progress)
         if not matches:
             return f"No hackathons found for '{query}' across Devpost, Unstop, Devfolio, or Luma."
 

@@ -31,7 +31,7 @@ class ApprovalBot:
         on_approve: Callable[[int], Awaitable[str]],
         on_scan_now: Callable[[], Awaitable[str]],
         on_summary_now: Callable[[], Awaitable[str]],
-        on_find_hackathon: Callable[[str], Awaitable[str]] | None = None,
+        on_find_hackathon: Callable[[str, Callable[[str], Awaitable[None]] | None], Awaitable[str]] | None = None,
     ) -> None:
         self.token = token
         self.default_chat_id = default_chat_id.strip()
@@ -127,13 +127,20 @@ class ApprovalBot:
         if not self.on_find_hackathon:
             await update.message.reply_text("Search handler is not configured.")
             return
-        await update.message.reply_text(f"Searching Devpost, Unstop, Devfolio & Luma for: *{query}*...", parse_mode="Markdown")
+        status_msg = await update.message.reply_text(
+            f"Searching Devpost, Unstop, Devfolio & Luma for *{query}*...\nEstimated time: ~20s",
+            parse_mode="Markdown",
+        )
+
+        async def update_progress(msg: str) -> None:
+            await status_msg.edit_text(msg, parse_mode="Markdown")
+
         try:
-            result = await self.on_find_hackathon(query)
+            result = await self.on_find_hackathon(query, update_progress)
         except Exception as exc:
             logger.exception("Hackathon search failed")
             result = f"Search failed: {exc}"
-        await update.message.reply_text(result)
+        await status_msg.edit_text(result)
 
     async def _cmd_summary(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         report = await self.on_summary_now()
