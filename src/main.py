@@ -48,6 +48,15 @@ class HackathonAgentService:
                 app_password=settings.gmail_app_password,
                 imap_host=settings.imap_host,
             )
+        self.mail2: ComposioGmailClient | None = None
+        second_account = os.getenv("COMPOSIO_GMAIL_ACCOUNT_ID_2", "").strip()
+        if settings.composio_api_key and second_account:
+            self.mail2 = ComposioGmailClient(
+                api_key=settings.composio_api_key,
+                connected_account_id=second_account,
+                target_email="",
+            )
+            logger.info("Second Gmail inbox enabled.")
         self.llm: OpenRouterClient | None = None
         if settings.openrouter_api_key:
             self.llm = OpenRouterClient(
@@ -83,16 +92,27 @@ class HackathonAgentService:
         auto_label = bool(mail_cfg.get("auto_label", True))
         auto_archive_news = bool(mail_cfg.get("auto_archive_newsletters", False))
 
-        emails = await asyncio.to_thread(
-            self.mail.fetch_recent_emails,
-            int(polling_cfg.get("lookback_days", 3)),
-            int(polling_cfg.get("max_emails_per_run", 40)),
-        )
+        emails = []
+        scan_errors: list[str] = []
+        for mail_client in [self.mail] + ([self.mail2] if self.mail2 else []):
+            try:
+                fetched = await asyncio.to_thread(
+                    mail_client.fetch_recent_emails,
+                    int(polling_cfg.get("lookback_days", 3)),
+                    int(polling_cfg.get("max_emails_per_run", 40)),
+                )
+            except Exception as exc:
+                logger.exception("Mail fetch failed for one inbox")
+                scan_errors.append(str(exc)[:150])
+                continue
+            emails.extend((mail_client, mail_item) for mail_item in fetched)
+        if not emails and scan_errors:
+            return f"Scan failed: {scan_errors[0]}"
 
         new_count = 0
         hackathon_count = 0
 
-        for item in emails:
+        for mail_client, item in emails:
             if self.db.is_email_processed(item.message_id):
                 continue
             new_count += 1
@@ -102,7 +122,7 @@ class HackathonAgentService:
                 action = "labeled_newsletter" if auto_label else "logged"
                 if auto_label:
                     await asyncio.to_thread(
-                        self.mail.apply_label,
+                        mail_client.apply_label,
                         item.uid,
                         labels.get("newsletter", "AI/Newsletters"),
                         auto_archive_news,
@@ -134,7 +154,7 @@ class HackathonAgentService:
             hackathon_count += 1
             if auto_label:
                 await asyncio.to_thread(
-                    self.mail.apply_label,
+                    mail_client.apply_label,
                     item.uid,
                     labels.get("hackathon", "AI/Hackathons"),
                     False,
@@ -157,6 +177,8 @@ class HackathonAgentService:
                 await self.bot.send_approval_request(hackathon_row)
 
         summary = f"Scan complete: {new_count} new email(s) checked, {hackathon_count} hackathon(s) sent for approval."
+        if scan_errors:
+            summary += f" Warning: one inbox failed ({scan_errors[0]})."
         logger.info(summary)
         return summary
 
