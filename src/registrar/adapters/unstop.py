@@ -2,41 +2,146 @@
 
 from __future__ import annotations
 
+import logging
 import re
+import tempfile
+import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlparse
 
-from playwright.async_api import Page
+from playwright.async_api import Locator, Page
 
 from src.registrar.base import (
     RegistrationResult,
     click_first_visible,
     fill_common_profile_fields,
-    fill_first_visible,
     page_has_manual_gate,
 )
 
+logger = logging.getLogger(__name__)
 
-async def _login(page: Page, url: str, creds: dict[str, str]) -> bool:
-    """Unstop login: email -> 'Login with Password' -> password -> Continue."""
-    path = urlparse(url).path or "/"
-    await page.goto(
-        f"https://unstop.com/auth/login?returnUrl={quote(path, safe='')}",
-        wait_until="domcontentloaded",
-        timeout=45000,
+ELEMENT_TIMEOUT_MS = 15000
+LOGIN_URL_TIMEOUT_MS = 20000
+
+LOGIN_FAILURE_TEXT = {
+    "login_page_failed": "the login page did not load",
+    "email_field_missing": "email field not found",
+    "email_fill_failed": "could not enter the email",
+    "password_option_missing": "'Login with Password' button not found",
+    "password_field_missing": "password field not found",
+    "password_fill_failed": "could not enter the password",
+    "submit_missing": "login submit button not found",
+    "still_on_login_page": (
+        "still on the login page after submit (wrong password, a bot check, or a Google/OTP-only account)"
+    ),
+}
+
+
+def _path(page: Page) -> str:
+    return urlparse(page.url).path or "/"
+
+
+async def _failure_screenshot(page: Page, reason: str) -> None:
+    """Save a debug screenshot to the OS temp dir. Never inside the repo, never committed."""
+    try:
+        target = Path(tempfile.gettempdir()) / f"unstop_login_{reason}_{int(time.time())}.png"
+        await page.screenshot(path=str(target), full_page=True)
+        logger.warning("Unstop login screenshot saved to %s (temp, not committed)", target)
+    except Exception as exc:
+        logger.warning("Unstop login screenshot failed: %s", type(exc).__name__)
+
+
+async def _fail(page: Page, reason: str, selector: str = "") -> str:
+    logger.warning(
+        "Unstop login failed step=%s selector=%s path=%s",
+        reason,
+        selector or "-",
+        _path(page),
     )
-    await page.wait_for_timeout(4000)
-    await click_first_visible(page, ["button:has-text('Ok, Continue')"])  # cookie banner
-    if not await fill_first_visible(page, ["input[type='email']"], creds["email"]):
-        return False
-    if not await click_first_visible(page, ["button:has-text('Login with Password')"]):
-        return False
-    await page.wait_for_timeout(1500)
-    if not await fill_first_visible(page, ["input[type='password']"], creds["password"]):
-        return False
-    await click_first_visible(page, ["button[type='submit']"])
-    await page.wait_for_timeout(6000)
-    return "/auth/login" not in page.url
+    await _failure_screenshot(page, reason)
+    return reason
+
+
+async def _visible(page: Page, selector: str) -> Locator | None:
+    """Wait for a visible element instead of sleeping. Returns None on timeout."""
+    loc = page.locator(selector).first
+    try:
+        await loc.wait_for(state="visible", timeout=ELEMENT_TIMEOUT_MS)
+        return loc
+    except Exception:
+        return None
+
+
+async def _login(page: Page, url: str, creds: dict[str, str]) -> str | None:
+    """Unstop login: email -> 'Login with Password' -> password -> submit.
+
+    Returns None on success, otherwise a short failure reason key (see LOGIN_FAILURE_TEXT).
+    Credential values are never logged. Playwright exception text is not logged because
+    fill errors can echo the typed value; only the exception type is logged.
+    """
+    path = urlparse(url).path or "/"
+    try:
+        await page.goto(
+            f"https://unstop.com/auth/login?returnUrl={quote(path, safe='')}",
+            wait_until="domcontentloaded",
+            timeout=45000,
+        )
+    except Exception as exc:
+        logger.warning("Unstop login goto failed path=%s err=%s", _path(page), type(exc).__name__)
+        return await _fail(page, "login_page_failed")
+
+    # Optional cookie banner: wait briefly, ignore if absent.
+    try:
+        await page.locator("button:has-text('Ok, Continue')").first.click(timeout=3000)
+    except Exception:
+        pass
+
+    email_loc = await _visible(page, "input[type='email']")
+    if email_loc is None:
+        return await _fail(page, "email_field_missing", "input[type='email']")
+    try:
+        await email_loc.fill(creds["email"])
+    except Exception as exc:
+        logger.warning("Unstop login fill failed selector=input[type='email'] err=%s", type(exc).__name__)
+        return await _fail(page, "email_fill_failed", "input[type='email']")
+
+    pw_option_sel = "button:has-text('Login with Password')"
+    pw_option = await _visible(page, pw_option_sel)
+    if pw_option is None:
+        return await _fail(page, "password_option_missing", pw_option_sel)
+    try:
+        await pw_option.click()
+    except Exception as exc:
+        logger.warning("Unstop login click failed selector=%s err=%s", pw_option_sel, type(exc).__name__)
+        return await _fail(page, "password_option_missing", pw_option_sel)
+
+    pw_sel = "input[type='password']"
+    pw_loc = await _visible(page, pw_sel)
+    if pw_loc is None:
+        return await _fail(page, "password_field_missing", pw_sel)
+    try:
+        await pw_loc.fill(creds["password"])
+    except Exception as exc:
+        logger.warning("Unstop login fill failed selector=%s err=%s", pw_sel, type(exc).__name__)
+        return await _fail(page, "password_fill_failed", pw_sel)
+
+    # Scope submit to the form that holds the password field, not any submit button on the page.
+    submit_sel = "form:has(input[type='password']) button[type='submit']"
+    submit = await _visible(page, submit_sel)
+    if submit is None:
+        return await _fail(page, "submit_missing", submit_sel)
+    try:
+        await submit.click()
+    except Exception as exc:
+        logger.warning("Unstop login click failed selector=%s err=%s", submit_sel, type(exc).__name__)
+        return await _fail(page, "submit_missing", submit_sel)
+
+    try:
+        await page.wait_for_url(lambda u: "/auth/login" not in u, timeout=LOGIN_URL_TIMEOUT_MS)
+    except Exception:
+        return await _fail(page, "still_on_login_page")
+    return None
 
 
 async def _click_register(page: Page) -> bool:
@@ -66,12 +171,10 @@ async def register_unstop(
         return RegistrationResult("needs_manual", f"{gate} Open: {url}")
 
     if creds.get("email") and creds.get("password"):
-        if not await _login(page, url, creds):
-            return RegistrationResult(
-                "needs_manual",
-                "Unstop login did not complete (wrong password, a bot check, or this account only uses Google/OTP "
-                f"sign-in). Open: {url}",
-            )
+        reason = await _login(page, url, creds)
+        if reason is not None:
+            detail = LOGIN_FAILURE_TEXT.get(reason, reason)
+            return RegistrationResult("needs_manual", f"Unstop login did not complete: {detail}. Open: {url}")
         await page.goto(url, wait_until="domcontentloaded", timeout=45000)
         await page.wait_for_timeout(4000)
 
@@ -98,3 +201,4 @@ async def register_unstop(
             return RegistrationResult("applied", "Registered on Unstop.", confirmation_ref=page.url)
 
     return RegistrationResult("needs_manual", f"Unstop form needs OTP or extra fields. Open: {page.url}")
+
