@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from typing import Awaitable, Callable
 
@@ -124,9 +126,76 @@ class ApprovalBot:
     async def _on_text_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message or not update.message.text:
             return
-        query = update.message.text.strip()
-        if query and not query.startswith("/"):
-            await self._handle_find_query(update, query)
+        text = update.message.text.strip()
+        if not text or text.startswith("/"):
+            return
+        lowered = text.lower()
+        for prefix in ("find ", "search ", "register ", "apply "):
+            if lowered.startswith(prefix):
+                query = text[len(prefix):].strip()
+                if query:
+                    await self._handle_find_query(update, query)
+                    return
+        await self._handle_chat(update, context, text)
+
+    async def _handle_chat(self, update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+        """Free-form AI chat with memory (last turns are stored in the database)."""
+        owner = self.get_chat_id()
+        if not update.effective_chat or (owner and str(update.effective_chat.id) != str(owner)):
+            return  # only answer the owner of this bot
+        try:
+            await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+        except Exception:
+            pass
+        try:
+            reply = await asyncio.to_thread(self._chat_reply, text)
+        except Exception as exc:
+            logger.exception("AI chat failed")
+            reply = f"Sorry, my AI brain hit an error: {exc}"
+        await update.message.reply_text(reply[:4000])
+
+    def _chat_reply(self, text: str) -> str:
+        from src.ai.openrouter_client import OpenRouterClient
+
+        try:
+            history = json.loads(self.db.get_kv("chat_history") or "[]")
+        except Exception:
+            history = []
+        known = ""
+        try:
+            data = self.db.get_weekly_report_data(days=21)
+
+            def row(h: dict) -> str:
+                return (
+                    f"- {h.get('title')} | {h.get('platform')} | deadline: {h.get('deadline') or 'unknown'}"
+                    f" | status: {h.get('status') or 'pending'} | {h.get('registration_url') or ''}"
+                )
+
+            pending = [row(h) for h in (data.get("pending") or [])[:10]]
+            applied = [row(h) for h in (data.get("all_applied") or [])[:10]]
+            known = (
+                "Hackathons found in his inbox, waiting for his approval:\n" + ("\n".join(pending) or "none")
+                + "\n\nHackathons already applied to:\n" + ("\n".join(applied) or "none")
+            )
+        except Exception:
+            logger.exception("Could not load hackathon context for chat")
+        system = (
+            "You are Hackathon Hunter, a sharp, friendly personal AI assistant for Cain, a first-year AI & ML "
+            "student at CIT Chennai, India. You help him pick, plan and finish hackathons (he prefers free, online, "
+            "beginner-friendly AI/ML and software events) and answer any other question he asks. Use the "
+            "conversation so far to understand follow-ups like 'that first one'. Use the hackathon list below "
+            "when relevant. You cannot browse the internet yourself: for a live search tell him to type "
+            "'find <hackathon name>', and to check his inbox he can send /scan. Never invent deadlines, prizes or "
+            "links; say when you are unsure. Reply in plain text only (no markdown symbols), under 180 words, "
+            "with a few emojis.\n\n" + known
+        )
+        transcript = "\n".join(f"{m['role'].capitalize()}: {m['content']}" for m in history[-10:])
+        prompt = (transcript + "\n" if transcript else "") + f"User: {text}\nAssistant:"
+        reply = OpenRouterClient().chat(system, prompt, temperature=0.4).strip()
+        history.append({"role": "user", "content": text})
+        history.append({"role": "assistant", "content": reply})
+        self.db.set_kv("chat_history", json.dumps(history[-12:]))
+        return reply
 
     async def _handle_find_query(self, update: Update, query: str) -> None:
         if not self.on_find_hackathon:
