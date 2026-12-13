@@ -97,10 +97,13 @@ class ApprovalBot:
     @staticmethod
     def _short(text: object, limit: int = 90) -> str:
         cleaned = re.sub(r"\s+", " ", str(text or "Untitled")).strip()
+        parts = [p.strip() for p in cleaned.split(" | ")]
+        if len(parts) > 1 and re.search(r"opportunity|invitation|registrations? open", parts[0], re.I):
+            cleaned = " | ".join(parts[1:])
         return cleaned if len(cleaned) <= limit else cleaned[: limit - 3] + "..."
 
-    def _build_week_view(self, days: int = 7, heading: str | None = None, waiting_only: bool = False):
-        """Return (text, keyboard, waiting_count) for a clean, structured hackathon list."""
+    def _build_week_pages(self, days: int = 7, heading: str | None = None, waiting_only: bool = False):
+        """Return (pages, waiting_count). Each page is (text, keyboard) and holds up to 4 hackathons."""
         data = self.db.get_weekly_report_data(days=days)
         rows: list[dict] = []
         seen: set = set()
@@ -109,65 +112,73 @@ class ApprovalBot:
                 continue
             seen.add(h.get("id"))
             rows.append(h)
-        waiting = [h for h in rows if h.get("status") in ("pending_approval", "needs_manual")]
+        waiting_all = [h for h in rows if h.get("status") in ("pending_approval", "needs_manual")]
         working = [h for h in rows if h.get("status") == "approved"]
         applied = [h for h in rows if h.get("status") == "applied"]
         skipped = [h for h in rows if h.get("status") == "skipped"]
-        other = [h for h in rows if h not in waiting + working + applied + skipped]
+        other = [h for h in rows if h not in waiting_all + working + applied + skipped]
+        waiting = waiting_all[:40]
 
         title = heading or f"HACKATHONS - LAST {days} DAYS"
         bar = "\u2501" * 18
-        lines = [f"\U0001F4C5 {title}", bar]
+        header = [f"\U0001F4C5 {title}", bar]
         if not rows:
-            lines.append(f"No hackathon emails found in the last {days} days.")
-            lines.append("Send /scan to check your inbox right now.")
-            return "\n".join(lines), None, 0
-        lines.append(
-            f"Found {len(rows)}  |  \u23F3 {len(waiting)} waiting  |  \u2705 {len(applied)} applied  |  \u23ED {len(skipped)} skipped"
-        )
+            return [("\n".join(header + [f"No hackathon emails found in the last {days} days.", "Send /scan to check your inbox right now."]), None)], 0
 
-        keyboard_rows = []
-        numbers = ["1\uFE0F\u20E3", "2\uFE0F\u20E3", "3\uFE0F\u20E3", "4\uFE0F\u20E3", "5\uFE0F\u20E3", "6\uFE0F\u20E3", "7\uFE0F\u20E3", "8\uFE0F\u20E3"]
-        if waiting:
-            lines += ["", f"\u23F3 WAITING FOR YOUR APPROVAL ({len(waiting)})", bar]
-            for idx, h in enumerate(waiting[:8]):
+        summary = (
+            f"Found {len(rows)}  |  \u23F3 {len(waiting_all)} waiting  |  \u2705 {len(applied)} applied  |  \u23ED {len(skipped)} skipped"
+        )
+        pages: list[tuple[str, InlineKeyboardMarkup | None]] = []
+        chunks = [waiting[i : i + 4] for i in range(0, len(waiting), 4)]
+        n = 0
+        for ci, chunk in enumerate(chunks):
+            if ci == 0:
+                lines = header + [summary, "", f"\u23F3 WAITING FOR YOUR APPROVAL ({len(waiting_all)})", bar]
+            else:
+                lines = [f"\u23F3 WAITING - part {ci + 1} of {len(chunks)}", bar]
+            keyboard_rows = []
+            for h in chunk:
+                n += 1
                 lines += [
-                    f"{numbers[idx]} {self._short(h.get('title'))}",
+                    f"\U0001F539 {n}. {self._short(h.get('title'))}",
                     f"   \U0001F310 {h.get('platform') or 'n/a'}  |  \U0001F3AE {h.get('mode') or 'n/a'}  |  \U0001F465 {h.get('team_rule') or 'n/a'}",
                     f"   \u23F0 Deadline: {h.get('deadline') or 'check the email'}",
                     f"   \U0001F517 {h.get('registration_url') or 'no link'}",
                     "",
                 ]
-                if idx < 5:
-                    keyboard_rows.append(
-                        [
-                            InlineKeyboardButton(f"\u2705 Approve {idx + 1}", callback_data=f"approve:{h['id']}"),
-                            InlineKeyboardButton(f"\u23ED Skip {idx + 1}", callback_data=f"skip:{h['id']}"),
-                        ]
-                    )
-            if len(waiting) > 8:
-                lines.append(f"...and {len(waiting) - 8} more waiting. Send /pending to see them all.")
+                keyboard_rows.append(
+                    [
+                        InlineKeyboardButton(f"\u2705 Approve {n}", callback_data=f"lapprove:{h['id']}"),
+                        InlineKeyboardButton(f"\u23ED Skip {n}", callback_data=f"lskip:{h['id']}"),
+                    ]
+                )
+            if ci == len(chunks) - 1 and len(waiting_all) > len(waiting):
+                lines.append(f"...and {len(waiting_all) - len(waiting)} older ones not shown.")
+            pages.append(("\n".join(lines).rstrip(), InlineKeyboardMarkup(keyboard_rows)))
+
         if not waiting_only:
+            tail: list[str] = []
+            if not waiting:
+                tail += header + [summary]
             if working:
-                lines += ["", f"\U0001F6E0 IN PROGRESS ({len(working)})", bar]
-                lines += [f"\u2022 {self._short(h.get('title'), 70)}" for h in working[:6]]
+                tail += ["", f"\U0001F6E0 IN PROGRESS ({len(working)})", bar]
+                tail += [f"\u2022 {self._short(h.get('title'), 70)}" for h in working[:8]]
             if applied:
-                lines += ["", f"\u2705 APPLIED ({len(applied)})", bar]
-                lines += [f"\u2022 {self._short(h.get('title'), 70)} ({h.get('platform') or 'n/a'})" for h in applied[:8]]
+                tail += ["", f"\u2705 APPLIED ({len(applied)})", bar]
+                tail += [f"\u2022 {self._short(h.get('title'), 70)} ({h.get('platform') or 'n/a'})" for h in applied[:10]]
             if other:
-                lines += ["", f"\u26A0\uFE0F NEEDS ATTENTION ({len(other)})", bar]
-                lines += [f"\u2022 {self._short(h.get('title'), 70)} - {h.get('status')}" for h in other[:6]]
+                tail += ["", f"\u26A0\uFE0F NEEDS ATTENTION ({len(other)})", bar]
+                tail += [f"\u2022 {self._short(h.get('title'), 70)} - {h.get('status')}" for h in other[:8]]
             if skipped:
-                lines += ["", f"\u23ED Skipped: {len(skipped)}"]
-        text = "\n".join(lines)
-        if len(text) > 3900:
-            text = text[:3890] + "\n..."
-        keyboard = InlineKeyboardMarkup(keyboard_rows) if keyboard_rows else None
-        return text, keyboard, len(waiting)
+                tail += ["", f"\u23ED Skipped: {len(skipped)}"]
+            if tail:
+                pages.append(("\n".join(tail).strip(), None))
+        return pages, len(waiting_all)
 
     async def _send_week_list(self, update: Update, days: int = 7) -> None:
-        text, keyboard, _ = self._build_week_view(days=days)
-        await update.message.reply_text(text, reply_markup=keyboard, disable_web_page_preview=True)
+        pages, _ = self._build_week_pages(days=days)
+        for text, keyboard in pages:
+            await update.message.reply_text(text[:4000], reply_markup=keyboard, disable_web_page_preview=True)
 
     async def _cmd_week(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         days = 7
@@ -176,8 +187,9 @@ class ApprovalBot:
         await self._send_week_list(update, days)
 
     async def _cmd_pending(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        text, keyboard, _ = self._build_week_view(days=60, heading="WAITING FOR YOUR APPROVAL", waiting_only=True)
-        await update.message.reply_text(text, reply_markup=keyboard, disable_web_page_preview=True)
+        pages, _ = self._build_week_pages(days=60, heading="WAITING FOR YOUR APPROVAL", waiting_only=True)
+        for text, keyboard in pages:
+            await update.message.reply_text(text[:4000], reply_markup=keyboard, disable_web_page_preview=True)
 
     async def send_digest(self) -> bool:
         """Morning digest: only sent when something is waiting for approval."""
@@ -186,10 +198,11 @@ class ApprovalBot:
         chat_id = self.get_chat_id()
         if not chat_id:
             return False
-        text, keyboard, waiting = self._build_week_view(days=14, heading="GOOD MORNING - HACKATHON DIGEST", waiting_only=True)
+        pages, waiting = self._build_week_pages(days=14, heading="GOOD MORNING - HACKATHON DIGEST", waiting_only=True)
         if not waiting:
             return False
-        await self.app.bot.send_message(chat_id=chat_id, text=text, reply_markup=keyboard, disable_web_page_preview=True)
+        for text, keyboard in pages:
+            await self.app.bot.send_message(chat_id=chat_id, text=text[:4000], reply_markup=keyboard, disable_web_page_preview=True)
         return True
 
     async def _cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -348,22 +361,66 @@ class ApprovalBot:
         await query.answer()
 
         action, raw_id = query.data.split(":", 1)
+        from_list = action.startswith("l")
+        if from_list:
+            action = action[1:]
         hackathon_id = int(raw_id)
         hackathon = self.db.get_hackathon(hackathon_id)
         if not hackathon:
-            await query.edit_message_text("Hackathon record not found.")
+            await query.message.reply_text("Hackathon record not found.")
             return
+        title = self._short(hackathon.get("title"), 70)
 
         if action == "skip":
             self.db.update_hackathon_status(hackathon_id, "skipped", "Skipped by user")
-            await query.edit_message_text(f"Skipped: {hackathon['title']}")
+            if from_list:
+                await self._drop_row(query, hackathon_id)
+                await query.message.reply_text(f"\u23ED Skipped: {title}")
+            else:
+                await query.edit_message_text(f"Skipped: {hackathon['title']}")
+            return
+
+        if action == "done":
+            self.db.update_hackathon_status(hackathon_id, "applied", "Registered manually by user")
+            await query.edit_message_text(f"\u2705 Marked as applied: {title}\nGood luck!")
             return
 
         if action == "approve":
             self.db.update_hackathon_status(hackathon_id, "approved", "Approved by user")
-            await query.edit_message_text(f"Approved! Registering for {hackathon['title']}...")
+            if from_list:
+                await self._drop_row(query, hackathon_id)
+                await query.message.reply_text(f"Approved! Registering for {title}...")
+            else:
+                await query.edit_message_text(f"Approved! Registering for {hackathon['title']}...")
             outcome = await self.on_approve(hackathon_id)
-            await query.message.reply_text(outcome)
+            keyboard = None
+            if "NEEDS_MANUAL" in outcome.upper():
+                outcome += (
+                    "\n\nWhat to do:\n"
+                    "1) Open the link above and register yourself (the robot can't log in or pass OTP/captcha).\n"
+                    "2) Come back and tap Done so it moves to your applied list."
+                )
+                keyboard = InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton("\u2705 Done - I registered", callback_data=f"done:{hackathon_id}"),
+                            InlineKeyboardButton("\u23ED Skip", callback_data=f"skip:{hackathon_id}"),
+                        ]
+                    ]
+                )
+            await query.message.reply_text(outcome, reply_markup=keyboard)
+
+    async def _drop_row(self, query, hackathon_id: int) -> None:
+        """Remove the tapped hackathon's buttons from a list page, keeping the others."""
+        try:
+            rows = [
+                list(row)
+                for row in query.message.reply_markup.inline_keyboard
+                if not any((b.callback_data or "").endswith(f":{hackathon_id}") for b in row)
+            ]
+            await query.edit_message_reply_markup(InlineKeyboardMarkup(rows) if rows else None)
+        except Exception:
+            logger.exception("Could not update list buttons")
 
     def build(self, post_init=None) -> Application:
         builder = Application.builder().token(self.token)
