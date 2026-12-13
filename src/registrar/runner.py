@@ -27,6 +27,11 @@ async def run_registration(
         return RegistrationResult("failed", "Missing registration URL.")
 
     creds = all_creds.get(platform, {})
+    if platform in ("devpost", "unstop", "devfolio") and not (creds.get("email") and creds.get("password")):
+        return RegistrationResult(
+            "needs_manual",
+            f"No saved {platform} login found (send /checkcreds to see what is saved). Open: {url}",
+        )
     adapter_map = {
         "devpost": register_devpost,
         "unstop": register_unstop,
