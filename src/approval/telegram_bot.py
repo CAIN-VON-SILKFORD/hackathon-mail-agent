@@ -151,7 +151,7 @@ class ApprovalBot:
             reply = await asyncio.to_thread(self._chat_reply, text)
         except Exception as exc:
             logger.exception("AI chat failed")
-            reply = f"Sorry, my AI brain hit an error: {exc}"
+            reply = f"Sorry, my AI brain hit an error. Try again in a minute.\n({str(exc)[:200]})"
         await update.message.reply_text(reply[:4000])
 
     def _chat_reply(self, text: str) -> str:
