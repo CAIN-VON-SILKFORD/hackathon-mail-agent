@@ -205,6 +205,52 @@ class ApprovalBot:
             await self.app.bot.send_message(chat_id=chat_id, text=text[:4000], reply_markup=keyboard, disable_web_page_preview=True)
         return True
 
+    def _waiting_rows(self) -> list[dict]:
+        """Hackathons waiting for approval, in the same order as the /pending list."""
+        data = self.db.get_weekly_report_data(days=60)
+        rows: list[dict] = []
+        seen: set = set()
+        for h in list(data.get("recent_hackathons") or []) + list(data.get("pending") or []):
+            if h.get("id") in seen:
+                continue
+            seen.add(h.get("id"))
+            if h.get("status") in ("pending_approval", "needs_manual"):
+                rows.append(h)
+        return rows[:40]
+
+    async def _approve_by_number(self, update: Update, number: int) -> None:
+        owner = self.get_chat_id()
+        if not update.effective_chat or (owner and str(update.effective_chat.id) != str(owner)):
+            return
+        rows = self._waiting_rows()
+        if not 1 <= number <= len(rows):
+            await update.message.reply_text(
+                f"I only see {len(rows)} hackathon(s) waiting. Send /pending to see the numbered list first."
+            )
+            return
+        hackathon = rows[number - 1]
+        hackathon_id = hackathon["id"]
+        title = self._short(hackathon.get("title"), 70)
+        self.db.update_hackathon_status(hackathon_id, "approved", "Approved by user (typed)")
+        await update.message.reply_text(f"Approved #{number}: {title}\nRegistering now...")
+        outcome = await self.on_approve(hackathon_id)
+        keyboard = None
+        if "NEEDS_MANUAL" in outcome.upper():
+            outcome += (
+                "\n\nWhat to do:\n"
+                "1) Open the link above and register yourself.\n"
+                "2) Come back and tap Done so it moves to your applied list."
+            )
+            keyboard = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("\u2705 Done - I registered", callback_data=f"done:{hackathon_id}"),
+                        InlineKeyboardButton("\u23ED Skip", callback_data=f"skip:{hackathon_id}"),
+                    ]
+                ]
+            )
+        await update.message.reply_text(outcome, reply_markup=keyboard)
+
     async def _cmd_checkcreds(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Show which platform logins are saved, without revealing passwords."""
         owner = self.get_chat_id()
@@ -286,6 +332,17 @@ class ApprovalBot:
             r"\b(list|hackathons?|scan|emails?|mails?|show|give)\b", lowered
         ):
             await self._send_week_list(update, 30 if "month" in lowered else 7)
+            return
+        by_number = re.fullmatch(
+            r"(?:please\s+)?(?:now\s+)?(?:register|apply|approve)(?:\s+(?:for|to|me|that|the|this|number|no\.?|hackathon|event|one|#))*\s*"
+            r"(?:(\d{1,2})(?:st|nd|rd|th)?|(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth))"
+            r"(?:\s+(?:hackathon|event|one))?[.!]?",
+            lowered,
+        )
+        if by_number:
+            words = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"]
+            number = int(by_number.group(1)) if by_number.group(1) else words.index(by_number.group(2)) + 1
+            await self._approve_by_number(update, number)
             return
         for prefix in ("find ", "search ", "register ", "apply "):
             if lowered.startswith(prefix):
