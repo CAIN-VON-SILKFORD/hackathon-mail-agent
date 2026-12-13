@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import base64
 import logging
 import re
@@ -115,6 +117,7 @@ class ComposioGmailClient:
             headers=self._headers(),
             json={
                 "connected_account_id": account_id,
+                "user_id": os.getenv("COMPOSIO_USER_ID", "cain-hackathon-agent"),
                 "arguments": arguments,
                 "version": "latest",
             },
