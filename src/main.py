@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -215,6 +216,13 @@ class HackathonAgentService:
         await self.bot.send_text(report)
         return report
 
+    async def send_daily_digest(self) -> None:
+        """Morning digest of hackathons waiting for approval (skipped when nothing is waiting)."""
+        try:
+            await self.bot.send_digest()
+        except Exception:
+            logger.exception("Daily digest failed")
+
     def run(self) -> None:
         if not self.settings.telegram_bot_token:
             raise RuntimeError("TELEGRAM_BOT_TOKEN is required to run the service.")
@@ -237,6 +245,14 @@ class HackathonAgentService:
                 hour=self.settings.weekly_summary_hour,
                 minute=self.settings.weekly_summary_minute,
                 id="weekly_summary",
+                replace_existing=True,
+            )
+            scheduler.add_job(
+                self.send_daily_digest,
+                "cron",
+                hour=int(os.getenv("DAILY_DIGEST_HOUR", "8")),
+                minute=0,
+                id="daily_digest",
                 replace_existing=True,
             )
             scheduler.start()
