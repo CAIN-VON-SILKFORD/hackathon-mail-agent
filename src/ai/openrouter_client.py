@@ -9,6 +9,10 @@ from typing import Any
 from openai import APIConnectionError, APIStatusError, AuthenticationError, OpenAI, RateLimitError
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_FALLBACK_MODELS = (
+    "google/gemma-4-31b-it:free,nvidia/nemotron-3-ultra-550b-a55b:free,"
+    "meta/muse-ember-1.1:free,nvidia/nemotron-3.5-lightning:free"
+)
 
 
 class OpenRouterConfigError(RuntimeError):
@@ -38,7 +42,23 @@ class OpenRouterClient:
         self._client = OpenAI(base_url=OPENROUTER_BASE_URL, api_key=self.api_key)
 
     def chat(self, system_prompt: str, user_prompt: str, temperature: float = 0.2) -> str:
-        """Send a chat completion request to OpenRouter with explicit error handling."""
+        """Send a chat request, falling back to other free models when one is rate-limited or down."""
+        fallbacks = [m.strip() for m in os.getenv("OPENROUTER_FALLBACK_MODELS", DEFAULT_FALLBACK_MODELS).split(",")]
+        models = [self.model] + [m for m in fallbacks if m and m != self.model]
+        last_error: Exception | None = None
+        for model in models:
+            try:
+                return self._chat_once(model, system_prompt, user_prompt, temperature)
+            except AuthenticationError as exc:
+                raise RuntimeError(
+                    "OpenRouter authentication failed. Verify OPENROUTER_API_KEY at https://openrouter.ai/keys."
+                ) from exc
+            except (RateLimitError, APIConnectionError, APIStatusError, RuntimeError) as exc:
+                last_error = exc
+                continue
+        raise RuntimeError(f"All OpenRouter models failed or are rate-limited. Last error: {last_error}")
+
+    def _chat_once(self, model: str, system_prompt: str, user_prompt: str, temperature: float) -> str:
         try:
             return self._send_messages(
                 [
@@ -46,29 +66,21 @@ class OpenRouterClient:
                     {"role": "user", "content": user_prompt},
                 ],
                 temperature=temperature,
+                model=model,
             )
         except APIStatusError as exc:
-            # Some Gemma providers reject the system role; fold instructions into user message and retry.
+            # Some providers reject the system role; fold instructions into the user message and retry.
             if exc.status_code == 400 and ("system" in str(exc.message).lower() or "developer" in str(exc.message).lower()):
                 return self._send_messages(
                     [{"role": "user", "content": f"Instructions:\n{system_prompt}\n\nTask:\n{user_prompt}"}],
                     temperature=temperature,
+                    model=model,
                 )
-            raise RuntimeError(f"OpenRouter API error ({exc.status_code}): {exc.message}") from exc
-        except AuthenticationError as exc:
-            raise RuntimeError(
-                "OpenRouter authentication failed. Verify OPENROUTER_API_KEY at https://openrouter.ai/keys."
-            ) from exc
-        except RateLimitError as exc:
-            raise RuntimeError(
-                f"OpenRouter rate limit reached for model '{self.model}'. Try again shortly or pick another slug from https://openrouter.ai/models."
-            ) from exc
-        except APIConnectionError as exc:
-            raise RuntimeError(f"Could not connect to OpenRouter at {OPENROUTER_BASE_URL}: {exc}") from exc
+            raise
 
-    def _send_messages(self, messages: list[dict[str, str]], temperature: float) -> str:
+    def _send_messages(self, messages: list[dict[str, str]], temperature: float, model: str | None = None) -> str:
         response = self._client.chat.completions.create(
-            model=self.model,
+            model=model or self.model,
             messages=messages,
             temperature=temperature,
             extra_headers=self.extra_headers,
