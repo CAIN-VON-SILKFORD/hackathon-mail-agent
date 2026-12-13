@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,27 @@ def load_profile() -> dict[str, Any]:
     return profile
 
 
+def _normalize_credentials(data: Any) -> dict[str, dict[str, str]]:
+    """Accept common spellings: 'Unstop'/'unstop.com', 'username'/'mail' -> email, 'pass' -> password."""
+    out: dict[str, dict[str, str]] = {}
+    if not isinstance(data, dict):
+        return out
+    for platform, creds in data.items():
+        if not isinstance(creds, dict):
+            continue
+        name = re.sub(r"\.(com|co|io|in|dev)$", "", str(platform).strip().lower())
+        clean: dict[str, str] = {}
+        for key, val in creds.items():
+            k = str(key).strip().lower()
+            if k in ("email", "mail", "username", "user", "login", "id", "email_id", "emailid"):
+                k = "email"
+            elif k in ("password", "pass", "pwd", "passwd"):
+                k = "password"
+            clean[k] = str(val).strip()
+        out[name] = clean
+    return out
+
+
 def load_platform_credentials() -> dict[str, dict[str, str]]:
     """Load platform credentials from env, decrypting with CREDENTIALS_FERNET_KEY if encrypted."""
     raw = os.getenv("PLATFORM_CREDENTIALS_JSON", "").strip()
@@ -53,11 +75,11 @@ def load_platform_credentials() -> dict[str, dict[str, str]]:
     if fernet_key and not raw.startswith("{"):
         try:
             decrypted = Fernet(fernet_key.encode()).decrypt(raw.encode()).decode("utf-8")
-            return json.loads(decrypted)
+            return _normalize_credentials(json.loads(decrypted))
         except InvalidToken as exc:
             raise ValueError("Failed to decrypt PLATFORM_CREDENTIALS_JSON with CREDENTIALS_FERNET_KEY") from exc
 
-    return json.loads(raw)
+    return _normalize_credentials(json.loads(raw))
 
 
 def load_rules() -> dict[str, Any]:
