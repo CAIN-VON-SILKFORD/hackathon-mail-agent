@@ -83,7 +83,12 @@ class ApprovalBot:
                 ]
             ]
         )
-        await self.app.bot.send_message(chat_id=chat_id, text=text, reply_markup=keyboard, parse_mode="Markdown")
+        try:
+            await self.app.bot.send_message(chat_id=chat_id, text=text, reply_markup=keyboard, parse_mode="Markdown")
+        except Exception:
+            # Email text can contain characters that break Telegram Markdown; resend as plain text.
+            logger.warning("Markdown send failed for '%s'; resending as plain text.", hackathon["title"])
+            await self.app.bot.send_message(chat_id=chat_id, text=text.replace("*", ""), reply_markup=keyboard)
 
     async def _cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if update.effective_chat:
