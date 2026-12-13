@@ -205,6 +205,37 @@ class ApprovalBot:
             await self.app.bot.send_message(chat_id=chat_id, text=text[:4000], reply_markup=keyboard, disable_web_page_preview=True)
         return True
 
+    async def _cmd_checkcreds(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Show which platform logins are saved, without revealing passwords."""
+        owner = self.get_chat_id()
+        if not update.effective_chat or (owner and str(update.effective_chat.id) != str(owner)):
+            return
+        from src.config import load_platform_credentials
+
+        try:
+            creds = load_platform_credentials()
+        except Exception as exc:
+            await update.message.reply_text(f"Could not read PLATFORM_CREDENTIALS_JSON: {str(exc)[:200]}")
+            return
+
+        def mask(email: str) -> str:
+            name, _, domain = email.partition("@")
+            return f"{name[:2]}***@{domain}" if domain else f"{email[:2]}***"
+
+        lines = ["\U0001F510 Saved platform logins (passwords hidden)", "\u2501" * 18]
+        for platform in ("devpost", "unstop", "devfolio", "luma"):
+            c = creds.get(platform) or {}
+            if c.get("email") and c.get("password"):
+                lines.append(f"\u2705 {platform}: {mask(c['email'])} + password saved")
+            elif c:
+                lines.append(f"\u26A0\uFE0F {platform}: found {sorted(c.keys())} but need both email and password")
+            else:
+                lines.append(f"\u274C {platform}: nothing saved")
+        extra = [k for k in creds if k not in ("devpost", "unstop", "devfolio", "luma")]
+        if extra:
+            lines.append(f"Other names found: {extra}")
+        await update.message.reply_text("\n".join(lines))
+
     async def _cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if update.effective_chat:
             chat_id = str(update.effective_chat.id)
@@ -435,6 +466,7 @@ class ApprovalBot:
         app.add_handler(CommandHandler("week", self._cmd_week))
         app.add_handler(CommandHandler("list", self._cmd_week))
         app.add_handler(CommandHandler("pending", self._cmd_pending))
+        app.add_handler(CommandHandler("checkcreds", self._cmd_checkcreds))
         app.add_handler(CallbackQueryHandler(self._on_button))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self._on_text_message))
         self.app = app
