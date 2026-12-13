@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from typing import Awaitable, Callable
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -92,6 +93,105 @@ class ApprovalBot:
             logger.warning("Markdown send failed for '%s'; resending as plain text.", hackathon["title"])
             await self.app.bot.send_message(chat_id=chat_id, text=text.replace("*", ""), reply_markup=keyboard)
 
+    # ------------------------------------------------------------------ weekly list / digest
+    @staticmethod
+    def _short(text: object, limit: int = 90) -> str:
+        cleaned = re.sub(r"\s+", " ", str(text or "Untitled")).strip()
+        return cleaned if len(cleaned) <= limit else cleaned[: limit - 3] + "..."
+
+    def _build_week_view(self, days: int = 7, heading: str | None = None, waiting_only: bool = False):
+        """Return (text, keyboard, waiting_count) for a clean, structured hackathon list."""
+        data = self.db.get_weekly_report_data(days=days)
+        rows: list[dict] = []
+        seen: set = set()
+        for h in list(data.get("recent_hackathons") or []) + list(data.get("pending") or []):
+            if h.get("id") in seen:
+                continue
+            seen.add(h.get("id"))
+            rows.append(h)
+        waiting = [h for h in rows if h.get("status") in ("pending_approval", "needs_manual")]
+        working = [h for h in rows if h.get("status") == "approved"]
+        applied = [h for h in rows if h.get("status") == "applied"]
+        skipped = [h for h in rows if h.get("status") == "skipped"]
+        other = [h for h in rows if h not in waiting + working + applied + skipped]
+
+        title = heading or f"HACKATHONS - LAST {days} DAYS"
+        bar = "\u2501" * 18
+        lines = [f"\U0001F4C5 {title}", bar]
+        if not rows:
+            lines.append(f"No hackathon emails found in the last {days} days.")
+            lines.append("Send /scan to check your inbox right now.")
+            return "\n".join(lines), None, 0
+        lines.append(
+            f"Found {len(rows)}  |  \u23F3 {len(waiting)} waiting  |  \u2705 {len(applied)} applied  |  \u23ED {len(skipped)} skipped"
+        )
+
+        keyboard_rows = []
+        numbers = ["1\uFE0F\u20E3", "2\uFE0F\u20E3", "3\uFE0F\u20E3", "4\uFE0F\u20E3", "5\uFE0F\u20E3", "6\uFE0F\u20E3", "7\uFE0F\u20E3", "8\uFE0F\u20E3"]
+        if waiting:
+            lines += ["", f"\u23F3 WAITING FOR YOUR APPROVAL ({len(waiting)})", bar]
+            for idx, h in enumerate(waiting[:8]):
+                lines += [
+                    f"{numbers[idx]} {self._short(h.get('title'))}",
+                    f"   \U0001F310 {h.get('platform') or 'n/a'}  |  \U0001F3AE {h.get('mode') or 'n/a'}  |  \U0001F465 {h.get('team_rule') or 'n/a'}",
+                    f"   \u23F0 Deadline: {h.get('deadline') or 'check the email'}",
+                    f"   \U0001F517 {h.get('registration_url') or 'no link'}",
+                    "",
+                ]
+                if idx < 5:
+                    keyboard_rows.append(
+                        [
+                            InlineKeyboardButton(f"\u2705 Approve {idx + 1}", callback_data=f"approve:{h['id']}"),
+                            InlineKeyboardButton(f"\u23ED Skip {idx + 1}", callback_data=f"skip:{h['id']}"),
+                        ]
+                    )
+            if len(waiting) > 8:
+                lines.append(f"...and {len(waiting) - 8} more waiting. Send /pending to see them all.")
+        if not waiting_only:
+            if working:
+                lines += ["", f"\U0001F6E0 IN PROGRESS ({len(working)})", bar]
+                lines += [f"\u2022 {self._short(h.get('title'), 70)}" for h in working[:6]]
+            if applied:
+                lines += ["", f"\u2705 APPLIED ({len(applied)})", bar]
+                lines += [f"\u2022 {self._short(h.get('title'), 70)} ({h.get('platform') or 'n/a'})" for h in applied[:8]]
+            if other:
+                lines += ["", f"\u26A0\uFE0F NEEDS ATTENTION ({len(other)})", bar]
+                lines += [f"\u2022 {self._short(h.get('title'), 70)} - {h.get('status')}" for h in other[:6]]
+            if skipped:
+                lines += ["", f"\u23ED Skipped: {len(skipped)}"]
+        text = "\n".join(lines)
+        if len(text) > 3900:
+            text = text[:3890] + "\n..."
+        keyboard = InlineKeyboardMarkup(keyboard_rows) if keyboard_rows else None
+        return text, keyboard, len(waiting)
+
+    async def _send_week_list(self, update: Update, days: int = 7) -> None:
+        text, keyboard, _ = self._build_week_view(days=days)
+        await update.message.reply_text(text, reply_markup=keyboard, disable_web_page_preview=True)
+
+    async def _cmd_week(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        days = 7
+        if context.args and context.args[0].isdigit():
+            days = max(1, min(60, int(context.args[0])))
+        await self._send_week_list(update, days)
+
+    async def _cmd_pending(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        text, keyboard, _ = self._build_week_view(days=60, heading="WAITING FOR YOUR APPROVAL", waiting_only=True)
+        await update.message.reply_text(text, reply_markup=keyboard, disable_web_page_preview=True)
+
+    async def send_digest(self) -> bool:
+        """Morning digest: only sent when something is waiting for approval."""
+        if not self.app:
+            return False
+        chat_id = self.get_chat_id()
+        if not chat_id:
+            return False
+        text, keyboard, waiting = self._build_week_view(days=14, heading="GOOD MORNING - HACKATHON DIGEST", waiting_only=True)
+        if not waiting:
+            return False
+        await self.app.bot.send_message(chat_id=chat_id, text=text, reply_markup=keyboard, disable_web_page_preview=True)
+        return True
+
     async def _cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if update.effective_chat:
             chat_id = str(update.effective_chat.id)
@@ -102,6 +202,8 @@ class ApprovalBot:
                 "/scan - Check inbox right now\n"
                 "/find <name> - Search Devpost/Unstop/Devfolio/Luma & apply\n"
                 "/summary - Get weekly summary now\n"
+                "/week - Hackathons from the last 7 days (also: /week 14)\n"
+                "/pending - Hackathons waiting for your approval\n"
                 "/status - View applied & pending count\n\n"
                 "You can also just type any hackathon name directly!",
                 parse_mode="Markdown",
@@ -130,6 +232,17 @@ class ApprovalBot:
         if not text or text.startswith("/"):
             return
         lowered = text.lower()
+        if lowered in ("list", "week", "my list", "weekly list", "week list", "this week", "last week"):
+            await self._send_week_list(update, 7)
+            return
+        if lowered in ("pending", "waiting"):
+            await self._cmd_pending(update, context)
+            return
+        if re.search(r"\b(week|weekly|7 days|seven days|month)\b", lowered) and re.search(
+            r"\b(list|hackathons?|scan|emails?|mails?|show|give)\b", lowered
+        ):
+            await self._send_week_list(update, 30 if "month" in lowered else 7)
+            return
         for prefix in ("find ", "search ", "register ", "apply "):
             if lowered.startswith(prefix):
                 query = text[len(prefix):].strip()
@@ -262,6 +375,9 @@ class ApprovalBot:
         app.add_handler(CommandHandler("find", self._cmd_find))
         app.add_handler(CommandHandler("summary", self._cmd_summary))
         app.add_handler(CommandHandler("status", self._cmd_status))
+        app.add_handler(CommandHandler("week", self._cmd_week))
+        app.add_handler(CommandHandler("list", self._cmd_week))
+        app.add_handler(CommandHandler("pending", self._cmd_pending))
         app.add_handler(CallbackQueryHandler(self._on_button))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self._on_text_message))
         self.app = app
