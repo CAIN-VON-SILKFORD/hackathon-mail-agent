@@ -38,6 +38,28 @@ LOGIN_FAILURE_TEXT = {
 }
 
 
+LAST_LOGIN_MESSAGE: dict[str, str] = {}
+
+
+async def _visible_messages(page: Page) -> str:
+    """Visible error/toast text on the page (never includes typed values)."""
+    found: list[str] = []
+    for selector in ("mat-error", "[role='alert']", "[class*='toast']", "[class*='snack']", "[class*='error-msg']", "[class*='err-msg']"):
+        try:
+            elements = await page.query_selector_all(selector)
+        except Exception:
+            continue
+        for element in elements[:3]:
+            try:
+                if await element.is_visible():
+                    text = re.sub(r"\s+", " ", (await element.inner_text()).strip())
+                    if text and text not in found:
+                        found.append(text[:120])
+            except Exception:
+                continue
+    return " / ".join(found[:2])
+
+
 def _path(page: Page) -> str:
     return urlparse(page.url).path or "/"
 
@@ -80,6 +102,7 @@ async def _login(page: Page, url: str, creds: dict[str, str]) -> str | None:
     Credential values are never logged. Playwright exception text is not logged because
     fill errors can echo the typed value; only the exception type is logged.
     """
+    LAST_LOGIN_MESSAGE.clear()
     path = urlparse(url).path or "/"
     try:
         await page.goto(
@@ -140,6 +163,7 @@ async def _login(page: Page, url: str, creds: dict[str, str]) -> str | None:
     try:
         await page.wait_for_url(lambda u: "/auth/login" not in u, timeout=LOGIN_URL_TIMEOUT_MS)
     except Exception:
+        LAST_LOGIN_MESSAGE["text"] = await _visible_messages(page)
         return await _fail(page, "still_on_login_page")
     return None
 
@@ -174,6 +198,8 @@ async def register_unstop(
         reason = await _login(page, url, creds)
         if reason is not None:
             detail = LOGIN_FAILURE_TEXT.get(reason, reason)
+            if reason == "still_on_login_page" and LAST_LOGIN_MESSAGE.get("text"):
+                detail += f" - Unstop said: {LAST_LOGIN_MESSAGE['text']}"
             return RegistrationResult("needs_manual", f"Unstop login did not complete: {detail}. Open: {url}")
         await page.goto(url, wait_until="domcontentloaded", timeout=45000)
         await page.wait_for_timeout(4000)
