@@ -116,6 +116,10 @@ class Settings:
     weekly_summary_hour: int = field(default_factory=lambda: int(os.getenv("WEEKLY_SUMMARY_HOUR", "20")))
     weekly_summary_minute: int = field(default_factory=lambda: int(os.getenv("WEEKLY_SUMMARY_MINUTE", "0")))
 
+    # AI release alerts are opt-in and remain disabled until explicitly enabled.
+    ai_news_enabled: bool = field(default_factory=lambda: os.getenv("AI_NEWS_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on"))
+    ai_news_poll_interval_minutes: int = field(default_factory=lambda: max(15, int(os.getenv("AI_NEWS_POLL_INTERVAL_MINUTES", "30"))))
+
     rules: dict[str, Any] = field(default_factory=load_rules)
     profile: dict[str, Any] = field(default_factory=load_profile)
     platform_credentials: dict[str, dict[str, str]] = field(default_factory=load_platform_credentials)

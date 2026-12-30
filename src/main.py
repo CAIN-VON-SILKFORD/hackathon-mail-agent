@@ -12,6 +12,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from src.ai.extractor import extract_hackathon_details
 from src.ai.openrouter_client import OpenRouterClient, OpenRouterConfigError
 from src.ai.summarizer import build_weekly_summary
+from src.ai_news.monitor import AIReleaseMonitor
 from src.approval.telegram_bot import ApprovalBot
 from src.config import Settings
 from src.mail.client import GmailImapClient
@@ -80,6 +81,14 @@ class HackathonAgentService:
             on_summary_now=self.send_weekly_summary,
             on_find_hackathon=self.search_and_prompt,
         )
+        self.ai_news = AIReleaseMonitor(self.db, self.bot.send_text)
+
+    async def poll_ai_releases(self) -> None:
+        try:
+            result = await self.ai_news.poll()
+            logger.info(result)
+        except Exception:
+            logger.exception("AI release intelligence poll failed")
 
     async def poll_inbox(self) -> str:
         """Fetch recent emails, apply mail rules, detect hackathons, and send approval prompts."""
@@ -260,6 +269,19 @@ class HackathonAgentService:
                 id="poll_inbox",
                 replace_existing=True,
             )
+            if self.settings.ai_news_enabled:
+                scheduler.add_job(
+                    self.poll_ai_releases,
+                    "interval",
+                    minutes=self.settings.ai_news_poll_interval_minutes,
+                    id="ai_release_intelligence",
+                    replace_existing=True,
+                    max_instances=1,
+                    coalesce=True,
+                )
+                logger.info("AI release intelligence enabled; polling every %s minutes.", self.settings.ai_news_poll_interval_minutes)
+            else:
+                logger.info("AI release intelligence is disabled (AI_NEWS_ENABLED=false).")
             scheduler.add_job(
                 self.send_weekly_summary,
                 "cron",
