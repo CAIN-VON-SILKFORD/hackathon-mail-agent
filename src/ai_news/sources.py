@@ -9,7 +9,8 @@ from email.utils import parsedate_to_datetime
 logger = logging.getLogger(__name__)
 FEEDS = {
     "OpenAI": "https://openai.com/news/rss.xml",
-    "Anthropic": "https://www.anthropic.com/news/rss.xml",
+    # Anthropic has no official news RSS; use this maintained newsroom mirror.
+    "Anthropic": "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_news.xml",
     "Google AI": "https://blog.google/technology/ai/rss/",
     "Hugging Face": "https://huggingface.co/blog/feed.xml",
     "Google DeepMind": "https://deepmind.google/blog/rss.xml",
@@ -64,7 +65,7 @@ def _parse_feed(xml_bytes, publisher):
     return output
 
 def fetch_latest():
-    """Fetch official feeds; individual source failures never stop other sources."""
+    """Fetch release feeds; individual source failures never stop other sources."""
     results = []
     for publisher, url in FEEDS.items():
         try:

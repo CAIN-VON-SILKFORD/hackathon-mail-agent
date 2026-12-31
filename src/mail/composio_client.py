@@ -1,9 +1,7 @@
-"""Composio REST API v3.1 Gmail client (works without IMAP App Passwords)."""
-
+"""Composio REST API v3 Gmail client (works without IMAP App Passwords)."""
 from __future__ import annotations
 
 import os
-
 import base64
 import logging
 import re
@@ -43,7 +41,6 @@ def _extract_from_payload(payload: dict[str, Any]) -> tuple[str, list[str]]:
             walk(part)
 
     walk(payload)
-
     links: list[str] = []
     seen: set[str] = set()
 
@@ -65,19 +62,13 @@ def _extract_from_payload(payload: dict[str, Any]) -> tuple[str, list[str]]:
     text = "\n".join(plain_parts).strip()
     for match in URL_REGEX.findall(text):
         add_link(match)
-
     return text, links
 
 
 class ComposioGmailClient:
-    """Reads and labels Gmail via Composio REST API using OAuth connection."""
+    """Reads and labels Gmail through Composio's current v3 tool execution API."""
 
-    def __init__(
-        self,
-        api_key: str,
-        connected_account_id: str = "",
-        target_email: str = "",
-    ) -> None:
+    def __init__(self, api_key: str, connected_account_id: str = "", target_email: str = "") -> None:
         self.api_key = api_key.strip()
         self.connected_account_id = connected_account_id.strip()
         self.target_email = target_email.strip().lower()
@@ -103,8 +94,7 @@ class ComposioGmailClient:
             raise RuntimeError("No ACTIVE Gmail account found in Composio.")
         if self.target_email:
             for item in items:
-                blob = str(item).lower()
-                if self.target_email in blob:
+                if self.target_email in str(item).lower():
                     self.connected_account_id = str(item["id"])
                     return self.connected_account_id
         self.connected_account_id = str(items[0]["id"])
@@ -113,14 +103,9 @@ class ComposioGmailClient:
     def _execute(self, client: httpx.Client, tool_slug: str, arguments: dict[str, Any]) -> dict[str, Any]:
         account_id = self._resolve_account_id(client)
         resp = client.post(
-            f"{COMPOSIO_BASE}/v3.1/tools/execute/{tool_slug}",
+            f"{COMPOSIO_BASE}/v3/tools/execute/{tool_slug}",
             headers=self._headers(),
-            json={
-                "connected_account_id": account_id,
-                "user_id": os.getenv("COMPOSIO_USER_ID", "cain-hackathon-agent"),
-                "arguments": arguments,
-                "version": "latest",
-            },
+            json={"connected_account_id": account_id, "arguments": arguments},
         )
         resp.raise_for_status()
         body = resp.json()
@@ -131,10 +116,8 @@ class ComposioGmailClient:
     def fetch_recent_emails(self, lookback_days: int = 3, limit: int = 40) -> list[EmailItem]:
         if not self.is_configured():
             return []
-
         after_date = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).strftime("%Y/%m/%d")
         items: list[EmailItem] = []
-
         with httpx.Client(timeout=30.0) as client:
             data = self._execute(
                 client,
@@ -146,8 +129,7 @@ class ComposioGmailClient:
                     "verbose": True,
                 },
             )
-            messages = data.get("messages") or []
-            for msg in messages:
+            for msg in data.get("messages") or []:
                 msg_id = str(msg.get("messageId") or msg.get("id") or "")
                 if not msg_id:
                     continue
@@ -156,16 +138,16 @@ class ComposioGmailClient:
                     str(h.get("name", "")).lower(): str(h.get("value", ""))
                     for h in (payload.get("headers") or [])
                 }
-                subject = str(msg.get("subject") or headers.get("subject") or "")
+                preview = msg.get("preview") or {}
+                subject = str(msg.get("subject") or preview.get("subject") or headers.get("subject") or "")
                 sender = str(msg.get("sender") or headers.get("from") or "")
                 date_raw = str(msg.get("messageTimestamp") or headers.get("date") or "")
                 body_text, links = _extract_from_payload(payload)
                 if not body_text:
-                    body_text = str(msg.get("messageText") or msg.get("snippet") or "")
+                    body_text = str(msg.get("messageText") or msg.get("snippet") or preview.get("body") or "")
                     for match in URL_REGEX.findall(body_text):
                         if match not in links:
                             links.append(match)
-
                 items.append(
                     EmailItem(
                         uid=msg_id,
@@ -177,7 +159,6 @@ class ComposioGmailClient:
                         date_raw=date_raw,
                     )
                 )
-
         return items
 
     def apply_label(self, uid: str, label: str, archive: bool = False) -> None:
@@ -196,7 +177,6 @@ class ComposioGmailClient:
                         lbl_obj = created.get("label") or created
                         if lbl_obj.get("id"):
                             self._label_cache[label] = str(lbl_obj["id"])
-
                 label_id = self._label_cache.get(label)
                 if not label_id:
                     return
