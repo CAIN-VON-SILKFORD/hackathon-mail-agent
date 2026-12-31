@@ -11,7 +11,19 @@ from src.ai_news.sources import fetch_latest
 
 logger = logging.getLogger(__name__)
 KEY = "ai_news_seen_urls_v1"
+KNOWN_SOURCES_KEY = "ai_news_known_sources_v1"
 MAX_SEEN = 1500
+
+# Publishers that existed before per-source tracking. Used only when KNOWN_SOURCES_KEY is absent,
+# so that existing sources are not re-baselined and newly added sources are.
+LEGACY_PUBLISHERS = frozenset(
+    {"OpenAI", "Anthropic", "Google AI", "Hugging Face", "Google DeepMind"}
+    | {f"GitHub: {repo}" for repo in (
+        "ollama/ollama", "vllm-project/vllm", "huggingface/transformers",
+        "modelcontextprotocol/servers", "langchain-ai/langchain", "run-llama/llama_index",
+        "unslothai/unsloth", "ggml-org/llama.cpp",
+    )}
+)
 
 TERMS = re.compile(r"\b(ai|artificial intelligence|llm|model|agent|mcp|inference|embedding|multimodal|reasoning|image generation|video generation|speech|voice|coding assistant|copilot|transformer|diffusion|gpu|vector database|open.?source)\b", re.I)
 
@@ -60,17 +72,20 @@ def is_relevant(item: dict) -> bool:
 
 def is_announcement(item: dict) -> bool:
     """True for genuine release or launch posts; False for opinion, research, or event posts."""
-    if str(item.get("publisher", "")).startswith("GitHub:"):
+    publisher = str(item.get("publisher", ""))
+    if publisher.startswith("GitHub:"):
         return True  # a GitHub release is a release by definition
     title = str(item.get("title", ""))
     summary = str(item.get("summary", ""))
     if NON_ANNOUNCEMENT.search(title):
         return False
+    if publisher.startswith("Product Hunt"):
+        return True  # a Product Hunt post is a new product launch
     return LAUNCH.search(f"{title} {summary}") is not None
 
 
-def load_seen(raw: str | None) -> list[str]:
-    """Load the stored URL list, preserving order and dropping duplicates."""
+def load_list(raw: str | None) -> list[str]:
+    """Load a stored JSON list, preserving order and dropping duplicates. Invalid input yields []."""
     if not raw:
         return []
     try:
@@ -80,6 +95,10 @@ def load_seen(raw: str | None) -> list[str]:
     if not isinstance(data, list):
         return []
     return list(dict.fromkeys(str(x) for x in data))
+
+
+def load_seen(raw: str | None) -> list[str]:
+    return load_list(raw)
 
 
 def format_alert(item: dict) -> str:
@@ -107,11 +126,35 @@ class AIReleaseMonitor:
             # First run establishes a baseline; it does not flood Telegram with old posts.
             baseline = list(dict.fromkeys(str(item["url"]) for item in candidates))
             self.db.set_kv(KEY, json.dumps(baseline[-MAX_SEEN:]))
+            self.db.set_kv(KNOWN_SOURCES_KEY, json.dumps(sorted({str(i["publisher"]) for i in items})))
             logger.info("AI release monitor baseline created with %d existing items.", len(baseline))
             return f"AI release baseline created ({len(baseline)} existing items); no old alerts sent."
+
         seen = load_seen(raw)
         seen_set = set(seen)
-        fresh = [item for item in candidates if str(item["url"]) not in seen_set]
+
+        # A source that returns entries for the first time (a newly added feed) is baselined silently:
+        # its current items are recorded as seen and never alerted, so adding a source does not flood
+        # the chat. Known sources are tracked from every returned item, not only announcements.
+        known_raw = self.db.get_kv(KNOWN_SOURCES_KEY)
+        known = set(load_list(known_raw)) if known_raw else set(LEGACY_PUBLISHERS)
+        returned = {str(item["publisher"]) for item in items}
+        newcomers = returned - known
+        if newcomers:
+            for item in candidates:
+                url = str(item["url"])
+                if str(item["publisher"]) in newcomers and url not in seen_set:
+                    seen.append(url)
+                    seen_set.add(url)
+            logger.info("Baselined new AI release sources silently: %s", sorted(newcomers))
+            self.db.set_kv(KEY, json.dumps(seen[-MAX_SEEN:]))
+        known |= returned
+        self.db.set_kv(KNOWN_SOURCES_KEY, json.dumps(sorted(known)))
+
+        fresh = [
+            item for item in candidates
+            if str(item["publisher"]) not in newcomers and str(item["url"]) not in seen_set
+        ]
         sent = 0
         for item in reversed(fresh):
             url = str(item["url"])

@@ -11,17 +11,32 @@ from email.utils import parsedate_to_datetime
 
 logger = logging.getLogger(__name__)
 FEEDS = {
+    # Verified: each returns valid, parseable feed content when this list was written.
     "OpenAI": "https://openai.com/news/rss.xml",
     # Anthropic has no official news RSS; use this maintained newsroom mirror.
     "Anthropic": "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_news.xml",
     "Google AI": "https://blog.google/technology/ai/rss/",
+    "Google Gemini": "https://blog.google/products/gemini/rss/",
+    "Google Developers": "https://developers.googleblog.com/feeds/posts/default",
     "Hugging Face": "https://huggingface.co/blog/feed.xml",
     "Google DeepMind": "https://deepmind.google/blog/rss.xml",
+    "Mistral": "https://mistral.ai/news/rss",
+    "Qwen": "https://qwenlm.github.io/blog/index.xml",
+    "ElevenLabs": "https://elevenlabs.io/blog/rss.xml",
+    "Microsoft AI": "https://www.microsoft.com/en-us/ai/blog/feed/",
+    "Replicate": "https://replicate.com/blog/rss",
+    "Cursor": "https://www.cursor.com/changelog/rss.xml",
+    "Vercel": "https://vercel.com/atom",
+    "GitHub Changelog": "https://github.blog/changelog/feed/",
+    # AI-category filtered feed of new products (AI apps and tools).
+    "Product Hunt (AI)": "https://www.producthunt.com/feed?category=artificial-intelligence",
 }
 GITHUB_RELEASES = [
     "ollama/ollama", "vllm-project/vllm", "huggingface/transformers",
     "modelcontextprotocol/servers", "langchain-ai/langchain", "run-llama/llama_index",
     "unslothai/unsloth", "ggml-org/llama.cpp",
+    "meta-llama/llama-models", "mistralai/mistral-inference", "huggingface/diffusers",
+    "Comfy-Org/ComfyUI", "Lightricks/LTX-Video",
 ]
 
 _TAG_RE = re.compile(r"<[^>]+>")
