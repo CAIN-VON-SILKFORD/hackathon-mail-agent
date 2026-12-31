@@ -53,14 +53,24 @@ class ApprovalBot:
             return self.default_chat_id
         return self.db.get_kv("telegram_chat_id")
 
-    async def send_text(self, text: str) -> None:
+    async def send_text(self, text: str, plain: bool = False) -> None:
+        """Send a message. Raises on failure so callers do not mark undelivered items as seen.
+
+        plain=True sends without Markdown parsing (use for untrusted text such as feed titles).
+        """
         if not self.app:
-            return
+            raise RuntimeError("Telegram app not ready")
         chat_id = self.get_chat_id()
         if not chat_id:
-            logger.warning("No TELEGRAM_CHAT_ID yet. Open your bot on Telegram and send /start.")
+            raise RuntimeError("No Telegram chat id; open the bot and send /start")
+        if plain:
+            await self.app.bot.send_message(chat_id=chat_id, text=text)
             return
-        await self.app.bot.send_message(chat_id=chat_id, text=text, parse_mode="Markdown")
+        try:
+            await self.app.bot.send_message(chat_id=chat_id, text=text, parse_mode="Markdown")
+        except Exception:
+            logger.warning("Markdown send failed; resending as plain text.")
+            await self.app.bot.send_message(chat_id=chat_id, text=text)
 
     async def send_approval_request(self, hackathon: dict) -> None:
         if not self.app:
