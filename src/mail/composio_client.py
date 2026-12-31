@@ -105,8 +105,10 @@ class ComposioGmailClient:
         resp = client.post(
             f"{COMPOSIO_BASE}/v3/tools/execute/{tool_slug}",
             headers=self._headers(),
-            json={"connected_account_id": account_id, "arguments": arguments},
+            json={"connected_account_id": account_id, "version": "latest", "arguments": arguments},
         )
+        if resp.is_error:
+            logger.error("Composio %s failed (HTTP %s): %s", tool_slug, resp.status_code, resp.text[:1200])
         resp.raise_for_status()
         body = resp.json()
         if body.get("error"):

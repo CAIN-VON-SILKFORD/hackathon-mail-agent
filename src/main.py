@@ -80,15 +80,18 @@ class HackathonAgentService:
             on_scan_now=self.poll_inbox,
             on_summary_now=self.send_weekly_summary,
             on_find_hackathon=self.search_and_prompt,
+            on_scan_ai_releases=self.poll_ai_releases,
         )
         self.ai_news = AIReleaseMonitor(self.db, self.bot.send_text)
 
-    async def poll_ai_releases(self) -> None:
+    async def poll_ai_releases(self) -> str:
         try:
             result = await self.ai_news.poll()
             logger.info(result)
-        except Exception:
+            return result
+        except Exception as exc:
             logger.exception("AI release intelligence poll failed")
+            return f"AI release scan failed: {str(exc)[:300]}"
 
     async def poll_inbox(self) -> str:
         """Fetch recent emails, apply mail rules, detect hackathons, and send approval prompts."""

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 from typing import Awaitable, Callable
 
@@ -35,6 +36,7 @@ class ApprovalBot:
         on_scan_now: Callable[[], Awaitable[str]],
         on_summary_now: Callable[[], Awaitable[str]],
         on_find_hackathon: Callable[[str, Callable[[str], Awaitable[None]] | None], Awaitable[str]] | None = None,
+        on_scan_ai_releases: Callable[[], Awaitable[str]] | None = None,
     ) -> None:
         self.token = token
         self.default_chat_id = default_chat_id.strip()
@@ -43,6 +45,7 @@ class ApprovalBot:
         self.on_scan_now = on_scan_now
         self.on_summary_now = on_summary_now
         self.on_find_hackathon = on_find_hackathon
+        self.on_scan_ai_releases = on_scan_ai_releases
         self.app: Application | None = None
 
     def get_chat_id(self) -> str | None:
@@ -294,7 +297,11 @@ class ApprovalBot:
                 "/summary - Get weekly summary now\n"
                 "/week - Hackathons from the last 7 days (also: /week 14)\n"
                 "/pending - Hackathons waiting for your approval\n"
-                "/status - View applied & pending count\n\n"
+                "/status - View applied & pending count\n"
+                "/releases - Manually check AI releases now\n"
+                "/scanreleases - Alias for /releases\n"
+                "/releasestatus - AI monitor status\n"
+                "/sources - Show monitored AI release sources\n\n"
                 "You can also just type any hackathon name directly!",
                 parse_mode="Markdown",
             )
@@ -430,6 +437,40 @@ class ApprovalBot:
             result = f"Search failed: {exc}"
         await status_msg.edit_text(result)
 
+    async def _cmd_releases(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await update.message.reply_text("Checking AI release sources now...")
+        if not self.on_scan_ai_releases:
+            await update.message.reply_text("AI release scan handler is not configured.")
+            return
+        try:
+            result = await self.on_scan_ai_releases()
+        except Exception as exc:
+            logger.exception("Manual AI release scan failed")
+            result = f"AI release scan failed: {str(exc)[:300]}"
+        await update.message.reply_text(result or "AI release scan finished.")
+
+    async def _cmd_release_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        raw = self.db.get_kv("ai_news_seen_urls_v1")
+        try:
+            tracked = len(json.loads(raw)) if raw else 0
+        except (TypeError, ValueError):
+            tracked = 0
+        enabled = os.getenv("AI_NEWS_ENABLED", "false").lower() in ("1", "true", "yes", "on")
+        interval = os.getenv("AI_NEWS_POLL_INTERVAL_MINUTES", "30")
+        await update.message.reply_text(
+            f"AI Release Intelligence: {'ENABLED' if enabled else 'DISABLED'}\n"
+            f"Automatic interval: every {interval} minutes\n"
+            f"Previously tracked release links: {tracked}\n"
+            "Use /releases to run a manual check now."
+        )
+
+    async def _cmd_release_sources(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        from src.ai_news.sources import FEEDS, GITHUB_RELEASES
+        lines = ["AI release sources:"]
+        lines.extend(f"• {name} (RSS/Atom)" for name in FEEDS)
+        lines.append(f"• GitHub releases ({len(GITHUB_RELEASES)} projects)")
+        await update.message.reply_text("\n".join(lines))
+
     async def _cmd_summary(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         report = await self.on_summary_now()
         await update.message.reply_text(report, parse_mode="Markdown")
@@ -524,6 +565,10 @@ class ApprovalBot:
         app.add_handler(CommandHandler("list", self._cmd_week))
         app.add_handler(CommandHandler("pending", self._cmd_pending))
         app.add_handler(CommandHandler("checkcreds", self._cmd_checkcreds))
+        app.add_handler(CommandHandler("releases", self._cmd_releases))
+        app.add_handler(CommandHandler("scanreleases", self._cmd_releases))
+        app.add_handler(CommandHandler("releasestatus", self._cmd_release_status))
+        app.add_handler(CommandHandler("sources", self._cmd_release_sources))
         app.add_handler(CallbackQueryHandler(self._on_button))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self._on_text_message))
         self.app = app
