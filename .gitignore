@@ -6,3 +6,4 @@ data/
 *.db
 config/profile.json
 screenshots/
+*storage_state*.json

@@ -231,6 +231,37 @@ class ApprovalBot:
                 rows.append(h)
         return rows[:40]
 
+    @staticmethod
+    def _manual_followup(outcome: str, hackathon_id: int) -> tuple[str, InlineKeyboardMarkup | None]:
+        """Add next steps and Done/Skip buttons to NEEDS_MANUAL results."""
+        if not outcome.startswith("[NEEDS_MANUAL]"):
+            return outcome, None
+        hints = {
+            "(session_expired)": "Your saved Unstop session cookie expired. Re-run scripts/save_unstop_session.py "
+            "and update UNSTOP_STORAGE_STATE_JSON.",
+            "(bot_check)": "A CAPTCHA / bot check paused the flow. The robot does not solve these.",
+            "(otp_required)": "An OTP prompt paused the flow. Only you can enter it.",
+            "(invalid_credentials)": "Unstop rejected the saved login. Check PLATFORM_CREDENTIALS_JSON.",
+        }
+        for marker, hint in hints.items():
+            if marker in outcome:
+                outcome += f"\n\n\u26A0\uFE0F {hint}"
+                break
+        outcome += (
+            "\n\nWhat to do:\n"
+            "1) Open the link above and register yourself.\n"
+            "2) Come back and tap Done so it moves to your applied list."
+        )
+        keyboard = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("\u2705 Done - I registered", callback_data=f"done:{hackathon_id}"),
+                    InlineKeyboardButton("\u23ED Skip", callback_data=f"skip:{hackathon_id}"),
+                ]
+            ]
+        )
+        return outcome, keyboard
+
     async def _approve_by_number(self, update: Update, number: int) -> None:
         owner = self.get_chat_id()
         if not update.effective_chat or (owner and str(update.effective_chat.id) != str(owner)):
@@ -247,21 +278,7 @@ class ApprovalBot:
         self.db.update_hackathon_status(hackathon_id, "approved", "Approved by user (typed)")
         await update.message.reply_text(f"Approved #{number}: {title}\nRegistering now...")
         outcome = await self.on_approve(hackathon_id)
-        keyboard = None
-        if "NEEDS_MANUAL" in outcome.upper():
-            outcome += (
-                "\n\nWhat to do:\n"
-                "1) Open the link above and register yourself.\n"
-                "2) Come back and tap Done so it moves to your applied list."
-            )
-            keyboard = InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton("\u2705 Done - I registered", callback_data=f"done:{hackathon_id}"),
-                        InlineKeyboardButton("\u23ED Skip", callback_data=f"skip:{hackathon_id}"),
-                    ]
-                ]
-            )
+        outcome, keyboard = self._manual_followup(outcome, hackathon_id)
         await update.message.reply_text(outcome, reply_markup=keyboard)
 
     async def _cmd_checkcreds(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -532,21 +549,7 @@ class ApprovalBot:
             else:
                 await query.edit_message_text(f"Approved! Registering for {hackathon['title']}...")
             outcome = await self.on_approve(hackathon_id)
-            keyboard = None
-            if "NEEDS_MANUAL" in outcome.upper():
-                outcome += (
-                    "\n\nWhat to do:\n"
-                    "1) Open the link above and register yourself (the robot can't log in or pass OTP/captcha).\n"
-                    "2) Come back and tap Done so it moves to your applied list."
-                )
-                keyboard = InlineKeyboardMarkup(
-                    [
-                        [
-                            InlineKeyboardButton("\u2705 Done - I registered", callback_data=f"done:{hackathon_id}"),
-                            InlineKeyboardButton("\u23ED Skip", callback_data=f"skip:{hackathon_id}"),
-                        ]
-                    ]
-                )
+            outcome, keyboard = self._manual_followup(outcome, hackathon_id)
             await query.message.reply_text(outcome, reply_markup=keyboard)
 
     async def _drop_row(self, query, hackathon_id: int) -> None:

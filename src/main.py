@@ -35,12 +35,15 @@ class HackathonAgentService:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        # One headless Chromium at a time: concurrent browsers risk OOM on a small instance.
+        self._registration_lock = asyncio.Lock()
         self.db = Database(database_url=settings.database_url, sqlite_path=settings.sqlite_path)
         if settings.composio_api_key:
             self.mail: ComposioGmailClient | GmailImapClient = ComposioGmailClient(
                 api_key=settings.composio_api_key,
                 connected_account_id=settings.composio_gmail_account_id,
                 target_email=settings.gmail_address,
+                user_id=settings.composio_user_id,
             )
             logger.info("Using Composio OAuth Gmail client.")
         else:
@@ -56,6 +59,7 @@ class HackathonAgentService:
                 api_key=settings.composio_api_key,
                 connected_account_id=second_account,
                 target_email="",
+                user_id=settings.composio_user_id,
             )
             logger.info("Second Gmail inbox enabled.")
         self.llm: OpenRouterClient | None = None
@@ -196,25 +200,30 @@ class HackathonAgentService:
 
     async def handle_approval(self, hackathon_id: int) -> str:
         """Run Playwright registration once the user taps Approve."""
-        hackathon = self.db.get_hackathon(hackathon_id)
-        if not hackathon:
-            return "Hackathon not found."
+        async with self._registration_lock:
+            hackathon = self.db.get_hackathon(hackathon_id)
+            if not hackathon:
+                return "Hackathon not found."
 
-        result = await run_registration(
-            platform=hackathon["platform"],
-            url=hackathon["registration_url"],
-            profile=self.settings.profile,
-            all_creds=self.settings.platform_credentials,
-        )
-        self.db.update_hackathon_status(hackathon_id, result.status, result.message)
-        self.db.record_application(
-            hackathon_id=hackathon_id,
-            platform=hackathon["platform"],
-            status=result.status,
-            confirmation_ref=result.confirmation_ref,
-            error_message="" if result.status == "applied" else result.message,
-        )
-        return f"[{result.status.upper()}] {hackathon['title']}\n{result.message}"
+            storage_state_json = (
+                self.db.get_kv("unstop_storage_state") if hackathon["platform"] == "unstop" else None
+            )
+            result = await run_registration(
+                platform=hackathon["platform"],
+                url=hackathon["registration_url"],
+                profile=self.settings.profile,
+                all_creds=self.settings.platform_credentials,
+                storage_state_json=storage_state_json,
+            )
+            self.db.update_hackathon_status(hackathon_id, result.status, result.message)
+            self.db.record_application(
+                hackathon_id=hackathon_id,
+                platform=hackathon["platform"],
+                status=result.status,
+                confirmation_ref=result.confirmation_ref,
+                error_message="" if result.status == "applied" else result.message,
+            )
+            return f"[{result.status.upper()}] {hackathon['title']}\n{result.message}"
 
     async def search_and_prompt(self, query: str, on_progress=None) -> str:
         """Search Devpost/Unstop/Devfolio/Luma by hackathon name and send approval cards."""

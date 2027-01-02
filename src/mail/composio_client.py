@@ -68,10 +68,12 @@ def _extract_from_payload(payload: dict[str, Any]) -> tuple[str, list[str]]:
 class ComposioGmailClient:
     """Reads and labels Gmail through Composio's current v3 tool execution API."""
 
-    def __init__(self, api_key: str, connected_account_id: str = "", target_email: str = "") -> None:
+    def __init__(self, api_key: str, connected_account_id: str = "", target_email: str = "", user_id: str = "") -> None:
         self.api_key = api_key.strip()
         self.connected_account_id = connected_account_id.strip()
         self.target_email = target_email.strip().lower()
+        self.user_id = user_id.strip()
+        self._user_id_cache: dict[str, str] = {}
         self._label_cache: dict[str, str] = {}
 
     def is_configured(self) -> bool:
@@ -100,15 +102,46 @@ class ComposioGmailClient:
         self.connected_account_id = str(items[0]["id"])
         return self.connected_account_id
 
+    def _resolve_user_id(self, client: httpx.Client, account_id: str) -> str:
+        """The user that owns this connected account; COMPOSIO_USER_ID is the fallback.
+
+        The account lookup response can contain OAuth tokens, so it is never logged.
+        """
+        if account_id in self._user_id_cache:
+            return self._user_id_cache[account_id]
+        try:
+            resp = client.get(f"{COMPOSIO_BASE}/v3/connected_accounts/{account_id}", headers=self._headers())
+            resp.raise_for_status()
+            data = resp.json()
+            owner = str(data.get("user_id") or data.get("entity_id") or "").strip()
+        except Exception as exc:
+            logger.warning("Composio account lookup failed (%s); using COMPOSIO_USER_ID.", type(exc).__name__)
+            return self.user_id  # not cached, so the lookup is retried next time
+        resolved = owner or self.user_id
+        if resolved:
+            self._user_id_cache[account_id] = resolved
+        return resolved
+
     def _execute(self, client: httpx.Client, tool_slug: str, arguments: dict[str, Any]) -> dict[str, Any]:
         account_id = self._resolve_account_id(client)
-        resp = client.post(
-            f"{COMPOSIO_BASE}/v3/tools/execute/{tool_slug}",
-            headers=self._headers(),
-            json={"connected_account_id": account_id, "version": "latest", "arguments": arguments},
-        )
+        user_id = self._resolve_user_id(client, account_id)
+        url = f"{COMPOSIO_BASE}/v3/tools/execute/{tool_slug}"
+        payload: dict[str, Any] = {"connected_account_id": account_id, "version": "latest", "arguments": arguments}
+        if user_id:
+            payload["user_id"] = user_id
+        resp = client.post(url, headers=self._headers(), json=payload)
+        if (
+            user_id
+            and resp.status_code == 400
+            and ("entity_id" in resp.text or "ActionExecute_ConnectedAccountEntityIdRequired" in resp.text)
+        ):
+            resp = client.post(url, headers=self._headers(), json={**payload, "entity_id": user_id})
         if resp.is_error:
-            logger.error("Composio %s failed (HTTP %s): %s", tool_slug, resp.status_code, resp.text[:1200])
+            detail = resp.text
+            for secret in (self.api_key, user_id):
+                if secret:
+                    detail = detail.replace(secret, "[redacted]")
+            logger.error("Composio %s failed (HTTP %s): %s", tool_slug, resp.status_code, detail[:1200])
         resp.raise_for_status()
         body = resp.json()
         if body.get("error"):

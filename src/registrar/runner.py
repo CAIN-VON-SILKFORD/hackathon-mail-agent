@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 from typing import Any
 
 from playwright.async_api import async_playwright
@@ -17,17 +19,50 @@ from src.registrar.base import RegistrationResult
 logger = logging.getLogger(__name__)
 
 
+def load_storage_state(db_value: str | None = None) -> dict[str, Any] | None:
+    """Optional saved Unstop session (Playwright storageState). Contents are never logged.
+
+    UNSTOP_STORAGE_STATE_JSON wins over the settings_kv value; malformed values are ignored.
+    """
+    sources = (
+        ("UNSTOP_STORAGE_STATE_JSON", os.getenv("UNSTOP_STORAGE_STATE_JSON", "")),
+        ("settings_kv unstop_storage_state", db_value or ""),
+    )
+    for name, raw in sources:
+        if not raw.strip():
+            continue
+        try:
+            state = json.loads(raw)
+            cookies = state.get("cookies", [])
+            origins = state.get("origins", [])
+            valid = (
+                isinstance(cookies, list)
+                and isinstance(origins, list)
+                and bool(cookies or origins)
+                and all(isinstance(item, dict) for item in cookies + origins)
+            )
+        except (ValueError, AttributeError, TypeError, RecursionError):
+            valid = False
+        if valid:
+            return {"cookies": cookies, "origins": origins}
+        logger.warning("Ignoring malformed %s (not a Playwright storageState object).", name)
+    return None
+
+
 async def run_registration(
     platform: str,
     url: str,
     profile: dict[str, Any],
     all_creds: dict[str, dict[str, str]],
+    storage_state_json: str | None = None,
 ) -> RegistrationResult:
     if not url:
         return RegistrationResult("failed", "Missing registration URL.")
 
     creds = all_creds.get(platform, {})
-    if platform in ("devpost", "unstop", "devfolio") and not (creds.get("email") and creds.get("password")):
+    storage_state = load_storage_state(storage_state_json) if platform == "unstop" else None
+    has_login = bool(creds.get("email") and creds.get("password"))
+    if platform in ("devpost", "unstop", "devfolio") and not (has_login or storage_state):
         return RegistrationResult(
             "needs_manual",
             f"No saved {platform} login found (send /checkcreds to see what is saved). Open: {url}",
@@ -46,9 +81,25 @@ async def run_registration(
     try:
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
-            context = await browser.new_context(viewport={"width": 1280, "height": 800})
-            page = await context.new_page()
             try:
+                viewport = {"width": 1280, "height": 800}
+                context = None
+                if storage_state:
+                    try:
+                        context = await browser.new_context(viewport=viewport, storage_state=storage_state)
+                    except Exception as exc:
+                        # Type only: Playwright error text could echo cookie values.
+                        logger.warning("Saved Unstop session rejected by the browser (%s).", type(exc).__name__)
+                        storage_state = None
+                if context is None:
+                    if platform == "unstop" and not has_login:
+                        return RegistrationResult(
+                            "needs_manual", f"Saved Unstop session could not be loaded (session_expired). Open: {url}"
+                        )
+                    context = await browser.new_context(viewport=viewport)
+                page = await context.new_page()
+                if storage_state:
+                    return await adapter(page, url, profile, creds, has_session=True)
                 return await adapter(page, url, profile, creds)
             finally:
                 await browser.close()

@@ -6,6 +6,7 @@ import logging
 import re
 import urllib.request
 import xml.etree.ElementTree as ET
+import zlib
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
@@ -57,10 +58,28 @@ def _date(value):
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%d")
 
 
+def _decompress(body, encoding):
+    """Undo gzip/deflate (urllib does not). Some CDNs compress even without a matching header."""
+    if body[:2] == b"\x1f\x8b" or encoding in ("gzip", "x-gzip"):
+        wbits = 31
+    elif encoding == "deflate":
+        wbits = 15 if body[:1] == b"\x78" else -15
+    else:
+        return body
+    return zlib.decompressobj(wbits).decompress(body, 5_000_000)
+
+
 def _fetch(url):
-    request = urllib.request.Request(url, headers={"User-Agent": "AI-Release-Intelligence/1.0", "Accept": "application/atom+xml, application/rss+xml, application/xml, text/xml"})
+    """Return (body, HTTP status, Content-Type)."""
+    request = urllib.request.Request(url, headers={
+        "User-Agent": "AI-Release-Intelligence/1.0",
+        "Accept": "application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.8",
+        "Accept-Encoding": "gzip, deflate",
+    })
     with urllib.request.urlopen(request, timeout=18) as response:
-        return response.read(2_000_000)
+        body = response.read(2_000_000)
+        encoding = (response.headers.get("Content-Encoding") or "").strip().lower()
+        return _decompress(body, encoding), response.status, response.headers.get("Content-Type", "")
 
 
 def _parse_feed(xml_bytes, publisher):
@@ -81,17 +100,30 @@ def _parse_feed(xml_bytes, publisher):
     return output
 
 
+def _fetch_feed(url, publisher):
+    body, status, content_type = _fetch(url)
+    head = body[:120].decode("utf-8", errors="replace")
+    if "text/html" in content_type.lower() or head.lstrip().lower().startswith(("<!doctype html", "<html")):
+        logger.warning("Skipping feed (%s): got HTML (HTTP %s, Content-Type %s)", publisher, status, content_type)
+        return []
+    try:
+        return _parse_feed(body, publisher)
+    except ET.ParseError:
+        logger.warning("Bad feed XML (%s): HTTP %s, Content-Type %s, starts %r", publisher, status, content_type, head)
+        raise
+
+
 def fetch_latest():
     """Fetch release feeds; individual source failures never stop other sources."""
     results = []
     for publisher, url in FEEDS.items():
         try:
-            results.extend(_parse_feed(_fetch(url), publisher))
+            results.extend(_fetch_feed(url, publisher))
         except Exception as exc:
             logger.warning("AI news feed failed (%s): %s", publisher, exc)
     for repo in GITHUB_RELEASES:
         try:
-            results.extend(_parse_feed(_fetch(f"https://github.com/{repo}/releases.atom"), f"GitHub: {repo}"))
+            results.extend(_fetch_feed(f"https://github.com/{repo}/releases.atom", f"GitHub: {repo}"))
         except Exception as exc:
             logger.warning("GitHub release feed failed (%s): %s", repo, exc)
     return results
