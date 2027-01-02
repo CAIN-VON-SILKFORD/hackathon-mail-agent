@@ -99,6 +99,8 @@ class Settings:
     composio_api_key: str = field(default_factory=lambda: os.getenv("COMPOSIO_API_KEY", "").strip())
     composio_gmail_account_id: str = field(default_factory=lambda: os.getenv("COMPOSIO_GMAIL_ACCOUNT_ID", "").strip())
 
+    composio_user_id: str = field(default_factory=lambda: os.getenv("COMPOSIO_USER_ID", "").strip())
+
     telegram_bot_token: str = field(default_factory=lambda: os.getenv("TELEGRAM_BOT_TOKEN", "").strip())
     telegram_chat_id: str = field(default_factory=lambda: os.getenv("TELEGRAM_CHAT_ID", "").strip())
 
